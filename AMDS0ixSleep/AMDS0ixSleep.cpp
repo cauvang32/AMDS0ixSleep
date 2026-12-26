@@ -9,11 +9,12 @@
  *   2. Evaluates \_SB_.PEP_ (AMDI0009) LPS0 _DSM Display Off/On and LPS0
  *      Entry/Exit hooks around sleepPlatform() so the ASUS EC sleeps & wakes
  *      LEDs/thermal state cleanly.
- *   3. Intercepts _pmCPUHalt(3) with interrupts masked (IF=0), clears stale
- *      GPE0/PM1 status bits, sends AMD Phoenix PMC SMU_MSG_OS_HINT(1), halts
- *      CPU0 in deep C3/C2/MWAIT while polling PM1_STS, GPE0 (EC GPE 0x4), and
- *      LAPIC IRR for external wake interrupts, sends SMU_MSG_OS_HINT(0) on wake,
- *      and returns cleanly into XNU.
+ *   3. Intercepts _pmCPUHalt(3) with interrupts masked (IF=0), suppresses RTC
+ *      DarkWake alarms by default for backpack safety, clears stale GPE0/PM1
+ *      status, resets/starts SMU S0i3 logging, sends SMU_MSG_OS_HINT(1), halts
+ *      CPU0 in deep C3/C2/MWAIT until wake, sends SMU_MSG_OS_HINT(0), dumps
+ *      SMU idlemask + S0i3 hardware metrics via SMU_MSG_LOG_DUMP_DATA, and
+ *      publishes diagnostics to syslog + IORegistry (IOPMrootDomain).
  */
 
 #include <Headers/plugin_start.hpp>
@@ -25,9 +26,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <machine/machine_routines.h>
 
 extern "C" {
@@ -110,12 +115,36 @@ static uint32_t              gMsftMask = 0;
 static uint32_t              gMsftRev  = 0;
 static uint32_t              gAmdMask  = 0;
 
-// AMD PMC Mailbox MMIO
-static IOMemoryMap      *gPmcMap  = nullptr;
-static volatile uint8_t *gPmcVa   = nullptr;
-static uint32_t          gMsgReg  = kPhoenixMsgReg;
-static uint32_t          gRespReg = kPhoenixRespReg;
-static uint32_t          gArgReg  = kPhoenixArgReg;
+// AMD PMC Mailbox MMIO & SMU S0i3 DRAM Metrics Mapping
+static IOMemoryMap      *gPmcMap            = nullptr;
+static volatile uint8_t *gPmcVa             = nullptr;
+static uint32_t          gMsgReg            = kPhoenixMsgReg;
+static uint32_t          gRespReg           = kPhoenixRespReg;
+static uint32_t          gArgReg            = kPhoenixArgReg;
+static uint32_t          gIdlemaskReg       = kPhoenixIdlemaskReg;
+
+static uint32_t          gSmuVersion        = 0;
+static uint32_t          gActiveConstraints = 0;
+static IOMemoryMap      *gSmuMetricsMap     = nullptr;
+static volatile uint8_t *gSmuMetricsVa      = nullptr;
+
+// Last Sleep Telemetry (written inside hookPmCPUHalt with IF=0, read after wake)
+struct LastSleepSummary {
+    uint32_t   iters          = 0;
+    uint32_t   pmTmrTicks     = 0;
+    uint32_t   enterResp      = 0;
+    uint32_t   exitResp       = 0;
+    uint32_t   dumpResp       = 0;
+    uint32_t   idlemaskBefore = 0;
+    uint32_t   idlemaskAfter  = 0;
+    WakeStatus wake           = {};
+    bool       spinAbort      = false;
+    bool       valid          = false;
+};
+
+static LastSleepSummary gLastSummary    = {};
+static SmuMetricsTable  gLastMetrics    = {};
+static bool             gHasLastMetrics = false;
 
 // LAPIC IRR Monitoring
 static bool              gX2apic   = false;
@@ -148,7 +177,7 @@ static KernelPatcher::KextInfo kextACPI {
 };
 
 // -----------------------------------------------------------------------------
-// Hardware Probe Helpers
+// Hardware Probe Helpers & PMC Mailbox
 // -----------------------------------------------------------------------------
 
 static bool isAmdCpu() {
@@ -161,6 +190,44 @@ static bool isAmdCpu() {
 static uint32_t smnRead32(IOPCIDevice *root, uint32_t smnAddr) {
     root->configWrite32(kPciSmnIndexReg, smnAddr);
     return root->configRead32(kPciSmnDataReg);
+}
+
+static inline uint32_t pmcRead32(uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(gPmcVa + off);
+}
+
+static inline void pmcWrite32(uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t *>(gPmcVa + off) = val;
+}
+
+static bool pmcWaitReady(uint32_t timeoutUs) {
+    for (uint32_t i = 0; i < timeoutUs; ++i) {
+        if (pmcRead32(gRespReg) != 0U) {
+            return true;
+        }
+        IODelay(1);
+    }
+    return (pmcRead32(gRespReg) != 0U);
+}
+
+static uint32_t pmcSendCmd(uint32_t msg, uint32_t arg, uint32_t *outArg = nullptr) {
+    if (gPmcVa == nullptr) {
+        return 0U;
+    }
+    if (!pmcWaitReady(100000U)) {
+        return 0xFFFFFFFFU;
+    }
+    pmcWrite32(gRespReg, 0U);
+    pmcWrite32(gArgReg, arg);
+    pmcWrite32(gMsgReg, msg);
+    if (!pmcWaitReady(100000U)) {
+        return 0xFFFFFFFEU;
+    }
+    const uint32_t resp = pmcRead32(gRespReg);
+    if (resp == kSmuRespOk && outArg != nullptr) {
+        *outArg = pmcRead32(gArgReg);
+    }
+    return resp;
 }
 
 static uint32_t evalDsmMask(IOACPIPlatformDevice *dev, const uint8_t uuid[16], uint32_t rev) {
@@ -269,6 +336,58 @@ static IOACPIPlatformDevice *findPepDevice() {
     return found;
 }
 
+static void initSmuLoggingOnce() {
+    if (gPmcVa == nullptr) {
+        return;
+    }
+
+    uint32_t ver = 0;
+    if (pmcSendCmd(kSmuMsgGetSmuVersion, 0U, &ver) == kSmuRespOk) {
+        gSmuVersion = ver;
+        SYSLOG("amds0ix", "SMU FW version %u.%u.%u (raw=0x%08x)",
+               (ver >> 16) & 0xFFU, (ver >> 8) & 0xFFU, ver & 0xFFU, ver);
+    }
+
+    if (gCfg.noMetrics) {
+        return;
+    }
+
+    uint32_t constraints = 0;
+    if (pmcSendCmd(kSmuMsgGetSupConstraints, 0U, &constraints) == kSmuRespOk) {
+        gActiveConstraints = constraints;
+    }
+
+    uint32_t dramLo = 0, dramHi = 0;
+    const uint32_t rLo = pmcSendCmd(kSmuMsgLogGetDramAddrLo, 0U, &dramLo);
+    const uint32_t rHi = pmcSendCmd(kSmuMsgLogGetDramAddrHi, 0U, &dramHi);
+    if (rLo != kSmuRespOk || rHi != kSmuRespOk) {
+        SYSLOG("amds0ix", "SMU DRAM log address query unsupported (rLo=%u rHi=%u)", rLo, rHi);
+        return;
+    }
+
+    const uint64_t dramPhys = validateSmuDramPhys(dramLo, dramHi);
+    if (dramPhys == 0ULL) {
+        SYSLOG("amds0ix", "invalid SMU DRAM log address (lo=0x%08x hi=0x%08x)", dramLo, dramHi);
+        return;
+    }
+
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(dramPhys),
+        kSmuDramMapSize,
+        kIODirectionInOut);
+    if (desc == nullptr) {
+        return;
+    }
+    gSmuMetricsMap = desc->map(kIOMapInhibitCache);
+    desc->release();
+    if (gSmuMetricsMap == nullptr) {
+        return;
+    }
+    gSmuMetricsVa = reinterpret_cast<volatile uint8_t *>(gSmuMetricsMap->getVirtualAddress());
+    SYSLOG("amds0ix", "mapped SMU metrics DRAM phys=0x%llx constraints=0x%08x",
+           dramPhys, gActiveConstraints);
+}
+
 static bool initPmcMailbox() {
     OSDictionary *matching = IOService::serviceMatching("IOPCIDevice");
     if (matching == nullptr) {
@@ -318,11 +437,14 @@ static bool initPmcMailbox() {
         }
         gPmcVa = reinterpret_cast<volatile uint8_t *>(gPmcMap->getVirtualAddress());
 
-        gMsgReg  = kPhoenixMsgReg;
-        gRespReg = kPhoenixRespReg;
-        gArgReg  = kPhoenixArgReg;
+        gMsgReg      = kPhoenixMsgReg;
+        gRespReg     = kPhoenixRespReg;
+        gArgReg      = kPhoenixArgReg;
+        gIdlemaskReg = (devId == kDevStrixRoot) ? kStrixIdlemaskReg : kPhoenixIdlemaskReg;
 
-        SYSLOG("amds0ix", "mapped AMD PMC (pci=1022:%04x phys=0x%llx)", devId, mmioPhys);
+        SYSLOG("amds0ix", "mapped AMD PMC (pci=1022:%04x phys=0x%llx idlemask=0x%x)",
+               devId, mmioPhys, gIdlemaskReg);
+        initSmuLoggingOnce();
         ok = true;
         break;
     }
@@ -394,9 +516,10 @@ static void initHardwareOnce() {
         }
     }
 
-    SYSLOG("amds0ix", "hw init done: cstate_base=0x%x mode=%u mwait_ibe=%d x2apic=%d pmc=%d",
+    SYSLOG("amds0ix", "hw init done: cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmc=%d metrics=%d rtcWake=%d strictWake=%d",
            gCStateBase, static_cast<unsigned>(gCfg.mode), gMwaitIbe ? 1 : 0,
-           gX2apic ? 1 : 0, (gPmcVa != nullptr) ? 1 : 0);
+           gX2apic ? 1 : 0, (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
+           gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0);
 
     __atomic_store_n(&gHwReady, 2, __ATOMIC_RELEASE);
 }
@@ -406,7 +529,7 @@ static void deferredInitCallback(thread_call_param_t, thread_call_param_t) {
 }
 
 // -----------------------------------------------------------------------------
-// LPS0 Entry / Exit (called with interrupts enabled around sleepPlatform)
+// LPS0 Entry / Exit & Wake Telemetry Publication (interrupts enabled)
 // -----------------------------------------------------------------------------
 
 static void lps0Enter() {
@@ -449,42 +572,116 @@ static void lps0Exit() {
     }
 }
 
+static void dictSetU64(OSDictionary *dict, const char *key, uint64_t val, unsigned int bits) {
+    if (OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(val), bits)) {
+        dict->setObject(key, num);
+        num->release();
+    }
+}
+
+static void publishSleepTelemetry() {
+    if (!gLastSummary.valid) {
+        return;
+    }
+
+    char blockerBuf[512];
+    blockerBuf[0] = '\0';
+    uint32_t blockerCount = 0;
+
+    if (gHasLastMetrics) {
+        blockerCount = formatSmuBlockers(gLastMetrics, gActiveConstraints, blockerBuf, sizeof(blockerBuf));
+    }
+
+    SYSLOG("amds0ix",
+           "wake summary: s0i3_ok=%u s0i3_us=%llu enter_us=%llu resume_us=%llu hint_cnt=%u idlemask=(0x%08x->0x%08x) wake=(pm1=0x%04x,gpe=0x%08x,irr=0x%08x) iters=%u spinAbort=%d blockers(%u)=[%s]",
+           gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
+           gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
+           gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeEnteringS0i3LastUs) : 0ULL,
+           gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeToResumeLastUs) : 0ULL,
+           gHasLastMetrics ? gLastMetrics.hintCount : 0U,
+           gLastSummary.idlemaskBefore,
+           gLastSummary.idlemaskAfter,
+           gLastSummary.wake.pm1Wake,
+           gLastSummary.wake.gpeWake,
+           gLastSummary.wake.irrWake,
+           gLastSummary.iters,
+           gLastSummary.spinAbort ? 1 : 0,
+           blockerCount,
+           blockerBuf[0] != '\0' ? blockerBuf : "none");
+
+    if (gHasLastMetrics && gLastMetrics.s0i3LastEntryStatus == 0U) {
+        SYSLOG("amds0ix",
+               "WARNING: Hardware S0i3 was NOT reached (idlemask=0x%08x blockers=[%s]) - do not store sleeping laptop in a closed bag until resolved!",
+               gLastSummary.idlemaskBefore,
+               blockerBuf[0] != '\0' ? blockerBuf : "none");
+    }
+
+    IOPMrootDomain *rootDomain = IOService::getPMRootDomain();
+    if (rootDomain == nullptr) {
+        return;
+    }
+
+    OSDictionary *dict = OSDictionary::withCapacity(16);
+    if (dict == nullptr) {
+        return;
+    }
+
+    if (gHasLastMetrics) {
+        OSBoolean *okBool = (gLastMetrics.s0i3LastEntryStatus != 0U) ? kOSBooleanTrue : kOSBooleanFalse;
+        dict->setObject("S0i3LastStatus", okBool);
+        dictSetU64(dict, "S0i3TableVersion", gLastMetrics.tableVersion, 32);
+        dictSetU64(dict, "S0i3HintCount", gLastMetrics.hintCount, 32);
+        dictSetU64(dict, "S0i3LastTimeUs", gLastMetrics.timeInS0i3LastUs, 64);
+        dictSetU64(dict, "S0i3TotalTimeUs", gLastMetrics.timeInS0i3TotalUs, 64);
+        dictSetU64(dict, "S0i3EnterTimeUs", gLastMetrics.timeEnteringS0i3LastUs, 64);
+        dictSetU64(dict, "S0i3ResumeTimeUs", gLastMetrics.timeToResumeLastUs, 64);
+    }
+
+    dictSetU64(dict, "IdlemaskBefore", gLastSummary.idlemaskBefore, 32);
+    dictSetU64(dict, "IdlemaskAfter", gLastSummary.idlemaskAfter, 32);
+    dictSetU64(dict, "ActiveConstraints", gActiveConstraints, 32);
+    dictSetU64(dict, "LastWakePm1", gLastSummary.wake.pm1Wake, 16);
+    dictSetU64(dict, "LastWakeGpe", gLastSummary.wake.gpeWake, 32);
+    dictSetU64(dict, "LastWakeIrr", gLastSummary.wake.irrWake, 32);
+    dictSetU64(dict, "LastSleepIters", gLastSummary.iters, 32);
+    dictSetU64(dict, "LastPmTmrTicks", gLastSummary.pmTmrTicks, 32);
+    dictSetU64(dict, "SmuVersion", gSmuVersion, 32);
+    dict->setObject("LastSpinAbort", gLastSummary.spinAbort ? kOSBooleanTrue : kOSBooleanFalse);
+
+    if (OSString *blkStr = OSString::withCString(blockerBuf)) {
+        dict->setObject("LastBlockers", blkStr);
+        blkStr->release();
+    }
+
+    rootDomain->setProperty("AMDS0ixTelemetry", dict);
+    dict->release();
+}
+
 // -----------------------------------------------------------------------------
-// IF=0 Safe Helpers inside _pmCPUHalt(3)
+// IF=0 Safe Helpers inside _pmCPUHalt(3) (zero allocations, zero locks)
 // -----------------------------------------------------------------------------
 
-static inline uint32_t pmcRead32(uint32_t off) {
-    return *reinterpret_cast<volatile uint32_t *>(gPmcVa + off);
+static void zeroSmuMetricsBuffer() {
+    if (gSmuMetricsVa == nullptr) {
+        return;
+    }
+    volatile uint32_t *dw = reinterpret_cast<volatile uint32_t *>(gSmuMetricsVa);
+    constexpr uint32_t kDwords = kSmuMetricsSize / 4U;
+    for (uint32_t i = 0; i < kDwords; ++i) {
+        dw[i] = 0U;
+    }
 }
 
-static inline void pmcWrite32(uint32_t off, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t *>(gPmcVa + off) = val;
-}
-
-static bool pmcWaitReady(uint32_t timeoutUs) {
-    for (uint32_t i = 0; i < timeoutUs; ++i) {
-        if (pmcRead32(gRespReg) != 0) {
-            return true;
-        }
-        IODelay(1);
+static void copySmuMetricsFromDram(SmuMetricsTable *dst) {
+    if (gSmuMetricsVa == nullptr || dst == nullptr) {
+        return;
     }
-    return (pmcRead32(gRespReg) != 0);
-}
-
-static uint32_t pmcSendOsHint(uint32_t sleepArg) {
-    if (gPmcVa == nullptr) {
-        return 0;
+    const volatile uint32_t *srcDw = reinterpret_cast<const volatile uint32_t *>(gSmuMetricsVa);
+    uint32_t *dstDw = reinterpret_cast<uint32_t *>(dst);
+    constexpr uint32_t kDwords = kSmuMetricsSize / 4U;
+    for (uint32_t i = 0; i < kDwords; ++i) {
+        dstDw[i] = srcDw[i];
     }
-    if (!pmcWaitReady(100000U)) {
-        return 0xFFFFFFFFU;
-    }
-    pmcWrite32(gRespReg, 0);
-    pmcWrite32(gArgReg, sleepArg);
-    pmcWrite32(gMsgReg, kSmuMsgOsHint);
-    if (!pmcWaitReady(100000U)) {
-        return 0xFFFFFFFEU;
-    }
-    return pmcRead32(gRespReg);
 }
 
 static uint32_t readLapicIrrWord(uint32_t idx) {
@@ -567,7 +764,11 @@ static void hookPmCPUHalt(uint32_t reason) {
         ioOut16(pm1Evt, kPm1ClearMask);
         if (pm1EnPort != 0) {
             savedPm1En = ioIn16(pm1EnPort);
-            ioOut16(pm1EnPort, savedPm1En | kPm1PwrBtnSts); // Keep PWRBTN_EN armed
+            uint16_t newPm1En = static_cast<uint16_t>(savedPm1En | kPm1PwrBtnSts);
+            if (!gCfg.rtcWake) {
+                newPm1En = static_cast<uint16_t>(newPm1En & ~kPm1RtcEn);
+            }
+            ioOut16(pm1EnPort, newPm1En);
         }
     }
 
@@ -582,7 +783,15 @@ static void hookPmCPUHalt(uint32_t reason) {
     uint32_t irrSnap[7] {};
     readIrrSnapshot(irrSnap);
 
-    const uint32_t enterResp = pmcSendOsHint(1U);
+    // Snapshot SMU idlemask and reset SMU S0i3 logging counters before entering sleep
+    const uint32_t idlemaskBefore = (gPmcVa != nullptr) ? pmcRead32(gIdlemaskReg) : 0U;
+    if (gSmuMetricsVa != nullptr && !gCfg.noMetrics) {
+        zeroSmuMetricsBuffer();
+        (void)pmcSendCmd(kSmuMsgLogReset, 0U);
+        (void)pmcSendCmd(kSmuMsgLogStart, 0U);
+    }
+
+    const uint32_t enterResp = pmcSendCmd(kSmuMsgOsHint, 1U);
 
     WakeStatus wake {};
     uint32_t iters = 0;
@@ -596,7 +805,7 @@ static void hookPmCPUHalt(uint32_t reason) {
         readIrrSnapshot(curIrr);
         const uint32_t irrDelta = computeIrrDelta(curIrr, irrSnap);
 
-        wake = evaluateWakeStatus(curPm1, curGpe, irrDelta);
+        wake = evaluateWakeStatus(curPm1, curGpe, irrDelta, gCfg.rtcWake, gCfg.strictWake);
         if (wake.shouldWake) {
             break;
         }
@@ -631,19 +840,46 @@ static void hookPmCPUHalt(uint32_t reason) {
         }
     }
 
-    const uint32_t exitResp = pmcSendOsHint(0U);
-    const uint32_t totalPmTmrTicks = ((ioIn32(pmTmr) & kPmTmrMask24) - sleepStartTmr) & kPmTmrMask24;
+    const uint32_t exitResp = pmcSendCmd(kSmuMsgOsHint, 0U);
+    const uint32_t idlemaskAfter = (gPmcVa != nullptr) ? pmcRead32(gIdlemaskReg) : 0U;
 
-    // Preserve PWRBTN_EN if a PM1 wake event latched so AppleACPIEventController
-    // systemDidWakePhase1() sees it cleanly; otherwise restore saved PM1_EN.
-    if (pm1EnPort != 0 && wake.pm1Wake == 0) {
-        ioOut16(pm1EnPort, savedPm1En);
+    uint32_t dumpResp = 0U;
+    if (gSmuMetricsVa != nullptr && !gCfg.noMetrics) {
+        dumpResp = pmcSendCmd(kSmuMsgLogDumpData, 0U);
+        if (dumpResp == kSmuRespOk) {
+            copySmuMetricsFromDram(&gLastMetrics);
+            gHasLastMetrics = true;
+        }
     }
 
+    const uint32_t totalPmTmrTicks = ((ioIn32(pmTmr) & kPmTmrMask24) - sleepStartTmr) & kPmTmrMask24;
+
+    if (pm1EnPort != 0) {
+        if (wake.pm1Wake == 0) {
+            ioOut16(pm1EnPort, savedPm1En);
+        } else if (!gCfg.rtcWake && (savedPm1En & kPm1RtcEn) != 0U) {
+            ioOut16(pm1EnPort, static_cast<uint16_t>(ioIn16(pm1EnPort) | kPm1RtcEn));
+        }
+    }
+
+    gLastSummary.iters          = iters;
+    gLastSummary.pmTmrTicks     = totalPmTmrTicks;
+    gLastSummary.enterResp      = enterResp;
+    gLastSummary.exitResp       = exitResp;
+    gLastSummary.dumpResp       = dumpResp;
+    gLastSummary.idlemaskBefore = idlemaskBefore;
+    gLastSummary.idlemaskAfter  = idlemaskAfter;
+    gLastSummary.wake           = wake;
+    gLastSummary.spinAbort      = esc.abortedSpin;
+    gLastSummary.valid          = true;
+
     if (gCfg.debug) {
-        kprintf("AMDS0ix: wake iters=%u tmr=%u pm1=0x%04x gpe=0x%08x irr=0x%08x pmc=(%u,%u) spinAbort=%d\n",
+        kprintf("AMDS0ix: wake iters=%u tmr=%u pm1=0x%04x gpe=0x%08x irr=0x%08x pmc=(%u,%u,%u) idle=(0x%x->0x%x) s0i3=(%u,%lluus) spinAbort=%d\n",
                 iters, totalPmTmrTicks, wake.pm1Wake, wake.gpeWake, wake.irrWake,
-                enterResp, exitResp, esc.abortedSpin ? 1 : 0);
+                enterResp, exitResp, dumpResp, idlemaskBefore, idlemaskAfter,
+                gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
+                gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
+                esc.abortedSpin ? 1 : 0);
     }
 }
 
@@ -662,6 +898,9 @@ static void hookSleepPlatform(void *self) {
         initHardwareOnce();
     }
 
+    gLastSummary.valid = false;
+    gHasLastMetrics    = false;
+
     lps0Enter();
     __atomic_store_n(&gInS0ix, true, __ATOMIC_RELEASE);
 
@@ -669,36 +908,36 @@ static void hookSleepPlatform(void *self) {
 
     __atomic_store_n(&gInS0ix, false, __ATOMIC_RELEASE);
     lps0Exit();
+
+    publishSleepTelemetry();
 }
 
 // -----------------------------------------------------------------------------
 // Config Parsing & Lilu Entry Points
 // -----------------------------------------------------------------------------
 
+static void parseBoolArg(const char *arg, bool *dst, bool defaultVal) {
+    uint32_t val = 0;
+    if (PE_parse_boot_argn(arg, &val, sizeof(val))) {
+        *dst = (val != 0U);
+    } else if (checkKernelArgument(arg)) {
+        *dst = defaultVal;
+    }
+}
+
 static void parseBootArgs() {
-    uint32_t dbg = 0;
-    if (PE_parse_boot_argn("amds0ixdbg", &dbg, sizeof(dbg)) && dbg != 0) {
-        gCfg.debug = true;
-    } else if (checkKernelArgument("-amds0ixdbg") || checkKernelArgument("amds0ixdbg")) {
+    parseBoolArg("amds0ixdbg", &gCfg.debug, true);
+    if (checkKernelArgument("-amds0ixdbg")) {
         gCfg.debug = true;
     }
+    parseBoolArg("amds0ix_nolps0", &gCfg.noLps0, true);
+    parseBoolArg("amds0ix_nopmc", &gCfg.noPmc, true);
+    parseBoolArg("amds0ix_nometrics", &gCfg.noMetrics, true);
+    parseBoolArg("amds0ix_ec_wake", &gCfg.ecWake, true);
+    parseBoolArg("amds0ix_rtc_wake", &gCfg.rtcWake, true);
+    parseBoolArg("amds0ix_strict_wake", &gCfg.strictWake, true);
 
     uint32_t tmp = 0;
-    if (PE_parse_boot_argn("amds0ix_nolps0", &tmp, sizeof(tmp))) {
-        gCfg.noLps0 = (tmp != 0);
-    } else if (checkKernelArgument("amds0ix_nolps0")) {
-        gCfg.noLps0 = true;
-    }
-
-    if (PE_parse_boot_argn("amds0ix_nopmc", &tmp, sizeof(tmp))) {
-        gCfg.noPmc = (tmp != 0);
-    } else if (checkKernelArgument("amds0ix_nopmc")) {
-        gCfg.noPmc = true;
-    }
-
-    if (PE_parse_boot_argn("amds0ix_ec_wake", &tmp, sizeof(tmp))) {
-        gCfg.ecWake = (tmp != 0);
-    }
     if (PE_parse_boot_argn("amds0ix_cstate_port", &tmp, sizeof(tmp)) && tmp > 0 && tmp < 0x10000U) {
         gCfg.overrideCStatePort = static_cast<uint16_t>(tmp);
     }

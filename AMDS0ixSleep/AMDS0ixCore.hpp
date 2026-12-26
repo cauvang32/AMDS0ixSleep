@@ -26,13 +26,26 @@ constexpr uint64_t kSmnPmcAddrHiMask     = 0x0000FFFFULL;
 constexpr uint64_t kPmcMmioOffset        = 0x10000ULL;
 constexpr uint32_t kPmcMmioSize          = 0x1000U;
 
-// Phoenix (0x14e8) PMC Mailbox Registers (verified from Linux amd-pmc.ko)
+// Phoenix (0x14e8) PMC Mailbox & Idlemask Registers (verified from Linux amd-pmc.ko)
 constexpr uint32_t kPhoenixMsgReg        = 0x538U;
 constexpr uint32_t kPhoenixRespReg       = 0x980U;
 constexpr uint32_t kPhoenixArgReg        = 0x9BCU;
+constexpr uint32_t kPhoenixIdlemaskReg   = 0x0D14U; // 0x14e8 / 0x14b5
+constexpr uint32_t kStrixIdlemaskReg     = 0x0F14U; // 0x1507
 
-constexpr uint32_t kSmuMsgOsHint         = 0x03U;
-constexpr uint32_t kSmuRespOk            = 0x01U;
+// SMU Mailbox Command IDs (verified from Linux amd-pmc.ko)
+constexpr uint32_t kSmuMsgGetSmuVersion      = 0x02U;
+constexpr uint32_t kSmuMsgOsHint             = 0x03U;
+constexpr uint32_t kSmuMsgLogGetDramAddrHi   = 0x04U;
+constexpr uint32_t kSmuMsgLogGetDramAddrLo   = 0x05U;
+constexpr uint32_t kSmuMsgLogStart           = 0x06U;
+constexpr uint32_t kSmuMsgLogReset           = 0x07U;
+constexpr uint32_t kSmuMsgLogDumpData        = 0x08U;
+constexpr uint32_t kSmuMsgGetSupConstraints  = 0x09U;
+constexpr uint32_t kSmuRespOk                = 0x01U;
+
+constexpr uint32_t kSmuMetricsSize           = 0x250U; // 592 bytes
+constexpr uint32_t kSmuDramMapSize           = 0x1000U;
 
 // AMD C-State & LAPIC MSRs
 constexpr uint32_t kMsrApicBase          = 0x0000001BU;
@@ -55,6 +68,7 @@ constexpr uint16_t kPm1GblSts            = (1U << 5);
 constexpr uint16_t kPm1PwrBtnSts         = (1U << 8);
 constexpr uint16_t kPm1SlpBtnSts         = (1U << 9);
 constexpr uint16_t kPm1RtcSts            = (1U << 10);
+constexpr uint16_t kPm1RtcEn             = (1U << 10);
 constexpr uint16_t kPm1WakSts            = (1U << 15);
 constexpr uint16_t kPm1WakeStsMask =
     kPm1PwrBtnSts | kPm1SlpBtnSts | kPm1RtcSts | kPm1WakSts;
@@ -102,8 +116,7 @@ enum AmdLps0Fn : uint32_t {
 };
 
 // -----------------------------------------------------------------------------
-// ACPICA ACPI_TABLE_FADT Layout Verification
-// Verified against AppleACPIPlatform _AcpiGbl_FADT (`[r13+0x2e] == SciInterrupt`)
+// ACPICA ACPI_TABLE_FADT & AMD SMU Metrics Table Layouts
 // -----------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct AcpiFadtLayout {
@@ -135,6 +148,24 @@ struct AcpiFadtLayout {
     uint8_t  gpe1Base;         // 0x5e
     uint8_t  cstControl;       // 0x5f
 };
+
+// Mirrors Linux struct smu_metrics (0x250 = 592 bytes) populated by SMU_MSG_LOG_DUMP_DATA
+struct SmuMetricsTable {
+    uint32_t tableVersion;                  // 0x000
+    uint32_t hintCount;                     // 0x004
+    uint32_t s0i3LastEntryStatus;           // 0x008
+    uint32_t timeInS0i2;                    // 0x00c
+    uint64_t timeEnteringS0i3LastUs;        // 0x010
+    uint64_t timeEnteringS0i3TotalUs;       // 0x018
+    uint64_t timeToResumeLastUs;            // 0x020
+    uint64_t timeToResumeTotalUs;           // 0x028
+    uint64_t timeInS0i3LastUs;              // 0x030
+    uint64_t timeInS0i3TotalUs;             // 0x038
+    uint64_t timeInSwDripsLastUs;           // 0x040
+    uint64_t timeInSwDripsTotalUs;          // 0x048
+    uint64_t timeConditionNotMetLastUs[32]; // 0x050..0x14f
+    uint64_t timeConditionNotMetTotalUs[32];// 0x150..0x24f
+};
 #pragma pack(pop)
 
 static_assert(offsetof(AcpiFadtLayout, sciInterrupt)    == 0x2E, "FADT sciInterrupt offset mismatch");
@@ -144,6 +175,51 @@ static_assert(offsetof(AcpiFadtLayout, pmTimerBlock)    == 0x4C, "FADT pmTimerBl
 static_assert(offsetof(AcpiFadtLayout, gpe0Block)       == 0x50, "FADT gpe0Block offset mismatch");
 static_assert(offsetof(AcpiFadtLayout, pm1EventLength)  == 0x58, "FADT pm1EventLength offset mismatch");
 static_assert(offsetof(AcpiFadtLayout, gpe0BlockLength) == 0x5C, "FADT gpe0BlockLength offset mismatch");
+
+static_assert(sizeof(SmuMetricsTable) == kSmuMetricsSize, "SmuMetricsTable size mismatch");
+static_assert(offsetof(SmuMetricsTable, tableVersion) == 0x00, "SmuMetricsTable tableVersion mismatch");
+static_assert(offsetof(SmuMetricsTable, hintCount) == 0x04, "SmuMetricsTable hintCount mismatch");
+static_assert(offsetof(SmuMetricsTable, s0i3LastEntryStatus) == 0x08, "SmuMetricsTable s0i3LastEntryStatus mismatch");
+static_assert(offsetof(SmuMetricsTable, timeEnteringS0i3LastUs) == 0x10, "SmuMetricsTable timeEnteringS0i3LastUs mismatch");
+static_assert(offsetof(SmuMetricsTable, timeToResumeLastUs) == 0x20, "SmuMetricsTable timeToResumeLastUs mismatch");
+static_assert(offsetof(SmuMetricsTable, timeInS0i3LastUs) == 0x30, "SmuMetricsTable timeInS0i3LastUs mismatch");
+static_assert(offsetof(SmuMetricsTable, timeInSwDripsLastUs) == 0x40, "SmuMetricsTable timeInSwDripsLastUs mismatch");
+static_assert(offsetof(SmuMetricsTable, timeConditionNotMetLastUs) == 0x50, "SmuMetricsTable timeConditionNotMetLastUs mismatch");
+static_assert(offsetof(SmuMetricsTable, timeConditionNotMetTotalUs) == 0x150, "SmuMetricsTable timeConditionNotMetTotalUs mismatch");
+
+struct IpBlockInfo {
+    const char *name;
+    uint32_t    bitMask;
+};
+
+// Phoenix / Family 19h Model 74h IP Block Map (matches Linux soc15_ip_blk_v2)
+inline constexpr IpBlockInfo kPhoenixIpBlocks[25] = {
+    { "DISPLAY",  (1U << 0)  },
+    { "CPU",      (1U << 1)  },
+    { "GFX",      (1U << 2)  },
+    { "VDD",      (1U << 3)  },
+    { "VDD_CCX",  (1U << 4)  },
+    { "ACP",      (1U << 5)  },
+    { "VCN_0",    (1U << 6)  },
+    { "VCN_1",    (1U << 7)  },
+    { "ISP",      (1U << 8)  },
+    { "NBIO",     (1U << 9)  },
+    { "DF",       (1U << 10) },
+    { "USB3_0",   (1U << 11) },
+    { "USB3_1",   (1U << 12) },
+    { "LAPIC",    (1U << 13) },
+    { "USB3_2",   (1U << 14) },
+    { "USB4_RT0", (1U << 15) },
+    { "USB4_RT1", (1U << 16) },
+    { "USB4_0",   (1U << 17) },
+    { "USB4_1",   (1U << 18) },
+    { "MPM",      (1U << 19) },
+    { "JPEG_0",   (1U << 20) },
+    { "JPEG_1",   (1U << 21) },
+    { "IPU",      (1U << 22) },
+    { "UMSCH",    (1U << 23) },
+    { "VPE",      (1U << 24) },
+};
 
 enum class IdleMode : uint8_t {
     C3    = 0,
@@ -155,7 +231,10 @@ struct Config {
     bool     debug      = false;
     bool     noLps0     = false;
     bool     noPmc      = false;
-    bool     ecWake     = true;
+    bool     noMetrics  = false; // amds0ix_nometrics=1 disables DRAM metrics readback
+    bool     ecWake     = true;  // GPE 0x4 (EC0/Lid) wake
+    bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
+    bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE only)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
 };
@@ -177,6 +256,19 @@ inline uint64_t computePmcMmioPhys(uint32_t smnLo, uint32_t smnHi) {
         return 0ULL;
     }
     return base + kPmcMmioOffset;
+}
+
+/// Validate the shared DRAM physical address returned by SMU_MSG_LOG_GETDRAM_ADDR_LO/HI.
+/// Rejects null, sentinel all-ones, low real-mode addresses (<1 MiB), and >1 TiB addresses.
+inline uint64_t validateSmuDramPhys(uint32_t lo, uint32_t hi) {
+    if (lo == 0xFFFFFFFFU && hi == 0xFFFFFFFFU) {
+        return 0ULL;
+    }
+    const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    if (addr < 0x100000ULL || addr >= 0x10000000000ULL) {
+        return 0ULL;
+    }
+    return addr;
 }
 
 /// Remap AppleACPIPlatformExpert sleep types 1, 2, 3, 7 from S3 (3) -> S0 (0)
@@ -220,13 +312,100 @@ struct WakeStatus {
     bool     shouldWake = false;
 };
 
-inline WakeStatus evaluateWakeStatus(uint16_t pm1Sts, uint32_t gpePending, uint32_t irrDelta) {
+/// Evaluate hardware wake conditions with optional bag-safety filters:
+/// - allowRtcWake=false suppresses kPm1RtcSts so scheduled macOS DarkWake RTC alarms
+///   cannot wake a closed laptop in a bag.
+/// - strictPhysicalWake=true suppresses external LAPIC IRR wakes so only physical PM1
+///   (power/sleep button) or GPE0 (EC/lid) events wake the system.
+inline WakeStatus evaluateWakeStatus(uint16_t pm1Sts,
+                                     uint32_t gpePending,
+                                     uint32_t irrDelta,
+                                     bool allowRtcWake = false,
+                                     bool strictPhysicalWake = false) {
     WakeStatus st;
-    st.pm1Wake    = static_cast<uint16_t>(pm1Sts & kPm1WakeStsMask);
+    const uint16_t pm1Mask = allowRtcWake
+        ? kPm1WakeStsMask
+        : static_cast<uint16_t>(kPm1WakeStsMask & ~kPm1RtcSts);
+    st.pm1Wake    = static_cast<uint16_t>(pm1Sts & pm1Mask);
     st.gpeWake    = gpePending;
-    st.irrWake    = irrDelta;
+    st.irrWake    = strictPhysicalWake ? 0U : irrDelta;
     st.shouldWake = (st.pm1Wake != 0U || st.gpeWake != 0U || st.irrWake != 0U);
     return st;
+}
+
+namespace detail {
+inline size_t appendStr(char *dst, size_t cap, size_t pos, const char *src) {
+    while (*src != '\0' && (pos + 1U) < cap) {
+        dst[pos++] = *src++;
+    }
+    return pos;
+}
+
+inline size_t appendU64(char *dst, size_t cap, size_t pos, uint64_t val) {
+    char rev[24];
+    size_t n = 0;
+    if (val == 0ULL) {
+        rev[n++] = '0';
+    } else {
+        while (val > 0ULL && n < sizeof(rev)) {
+            rev[n++] = static_cast<char>('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0U && (pos + 1U) < cap) {
+        dst[pos++] = rev[--n];
+    }
+    return pos;
+}
+} // namespace detail
+
+/// Format active SMU S0i3 IP-block blockers from SmuMetricsTable into `out` as "DISPLAY:1200us NBIO:450us".
+/// Returns number of blocking IP blocks found.
+inline uint32_t formatSmuBlockers(const SmuMetricsTable &m,
+                                  uint32_t activeConstraints,
+                                  char *out,
+                                  size_t outSize) {
+    if (out != nullptr && outSize > 0U) {
+        out[0] = '\0';
+    }
+    size_t pos = 0;
+    uint32_t count = 0;
+
+    for (uint32_t bit = 0; bit < 32U; ++bit) {
+        if (activeConstraints != 0U && (activeConstraints & (1U << bit)) == 0U) {
+            continue;
+        }
+        const uint64_t blockedUs = m.timeConditionNotMetLastUs[bit];
+        if (blockedUs == 0ULL) {
+            continue;
+        }
+        count++;
+        if (out == nullptr || outSize < 2U) {
+            continue;
+        }
+
+        if (count > 1U) {
+            if (pos + 2U >= outSize) {
+                continue;
+            }
+            pos = detail::appendStr(out, outSize, pos, " ");
+        }
+
+        if (bit < (sizeof(kPhoenixIpBlocks) / sizeof(kPhoenixIpBlocks[0]))) {
+            pos = detail::appendStr(out, outSize, pos, kPhoenixIpBlocks[bit].name);
+        } else {
+            pos = detail::appendStr(out, outSize, pos, "IP");
+            pos = detail::appendU64(out, outSize, pos, bit);
+        }
+        pos = detail::appendStr(out, outSize, pos, ":");
+        pos = detail::appendU64(out, outSize, pos, blockedUs);
+        pos = detail::appendStr(out, outSize, pos, "us");
+    }
+
+    if (out != nullptr && outSize > 0U) {
+        out[pos < outSize ? pos : (outSize - 1U)] = '\0';
+    }
+    return count;
 }
 
 struct IdleEscalationState {
