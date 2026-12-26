@@ -70,14 +70,11 @@ jobs:
       - name: Download official Lilu DEBUG SDK
         run: |
           mkdir -p .deps/lilu-bin
-          LILU_URL="$(curl -fsSL https://api.github.com/repos/acidanthera/Lilu/releases/latest | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith("-DEBUG.zip")))' || true)"
-          if [[ -z "${LILU_URL}" ]]; then
-            LILU_URL="https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip"
-          fi
+          LILU_URL="https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip"
           echo "Downloading ${LILU_URL}"
           curl -fsSL -L "${LILU_URL}" -o /tmp/lilu.zip
           unzip -q /tmp/lilu.zip -d .deps/lilu-bin
-          ls -la .deps/lilu-bin/Lilu.kext/Contents/Resources || true
+          ls -la .deps/lilu-bin/Lilu.kext/Contents/Resources
 
       - name: Build XhciNudge.kext (x86_64)
         env:

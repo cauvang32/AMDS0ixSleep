@@ -179,8 +179,14 @@ static void scanControllers() {
         pci->retain();
         slot.dev = pci;
 
-        pci->extendedFindPCICapability(0x05, &slot.msiCapOff);
-        pci->extendedFindPCICapability(0x01, &slot.pmCapOff);
+        IOByteCount capOff = 0;
+        if (pci->extendedFindPCICapability(0x05, &capOff) != 0) {
+            slot.msiCapOff = static_cast<uint8_t>(capOff);
+        }
+        capOff = 0;
+        if (pci->extendedFindPCICapability(0x01, &capOff) != 0) {
+            slot.pmCapOff = static_cast<uint8_t>(capOff);
+        }
 
         IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
         if (map != nullptr) {
