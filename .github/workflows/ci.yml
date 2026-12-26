@@ -1,0 +1,135 @@
+name: CI Build & Test (x86_64 macOS Kexts + ACPI + Unit Tests)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-acpi-and-unit-tests:
+    name: Linux ACPICA, Script & C++ Core Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ACPICA tools (iasl) & g++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acpica-tools g++
+
+      - name: Verify pure-Python AML builder & checksums
+        run: python3 ACPI/build_aml.py --verify
+
+      - name: Verify ACPICA iasl compile & disassemble round-trip
+        run: |
+          mkdir -p /tmp/acpi-test
+          cp ACPI/SSDT-ALIBFix.dsl ACPI/SSDT-S0ix.dsl ACPI/SSDT-ALIBFix.aml ACPI/SSDT-S0ix.aml /tmp/acpi-test/
+          iasl -ve /tmp/acpi-test/SSDT-ALIBFix.dsl
+          iasl -ve /tmp/acpi-test/SSDT-S0ix.dsl
+          iasl -d /tmp/acpi-test/SSDT-ALIBFix.aml
+          iasl -d /tmp/acpi-test/SSDT-S0ix.aml
+          cat /tmp/acpi-test/SSDT-ALIBFix.dsl
+          cat /tmp/acpi-test/SSDT-S0ix.dsl
+
+      - name: Run C++17 unit tests with ASan + UBSan
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix
+          /tmp/test_amds0ix
+
+      - name: Validate shell scripts & Info.plist files
+        run: |
+          bash -n XhciNudge/build.sh
+          bash -n AMDS0ixSleep/build.sh
+          bash -n scripts/install-to-ocesp.sh
+          bash -n scripts/rollback-ocesp.sh
+          python3 - << 'PY'
+          import plistlib
+          for p in ["XhciNudge/Info.plist", "AMDS0ixSleep/Info.plist"]:
+              with open(p, "rb") as f:
+                  d = plistlib.load(f)
+              assert d["CFBundleIdentifier"] and d["CFBundleExecutable"]
+              print("Plist OK:", p, d["CFBundleIdentifier"], d["CFBundleVersion"])
+          PY
+
+  macos-x86_64-build-and-test:
+    name: macOS x86_64 Build & Kext Link Test
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Acidanthera MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: .deps/MacKernelSDK
+
+      - name: Download official Lilu 1.7.3 DEBUG SDK
+        run: |
+          mkdir -p .deps/lilu-bin
+          curl -fsSL -L https://github.com/acidanthera/Lilu/releases/download/1.7.3/Lilu-1.7.3-DEBUG.zip -o /tmp/lilu.zip
+          unzip -q /tmp/lilu.zip -d .deps/lilu-bin
+          ls -la .deps/lilu-bin/Lilu.kext/Contents/Resources || true
+
+      - name: Build XhciNudge.kext (x86_64)
+        env:
+          MACKERNEL_SDK: ${{ github.workspace }}/.deps/MacKernelSDK
+        run: |
+          chmod +x XhciNudge/build.sh
+          ./XhciNudge/build.sh
+
+      - name: Build AMDS0ixSleep.kext (x86_64)
+        env:
+          MACKERNEL_SDK: ${{ github.workspace }}/.deps/MacKernelSDK
+          LILU_KEXT: ${{ github.workspace }}/.deps/lilu-bin/Lilu.kext
+        run: |
+          chmod +x AMDS0ixSleep/build.sh
+          ./AMDS0ixSleep/build.sh
+
+      - name: Verify Mach-O architecture, Info.plist, codesign & kernel linking
+        run: |
+          plutil -lint XhciNudge/build/XhciNudge.kext/Contents/Info.plist
+          plutil -lint AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/Info.plist
+
+          file XhciNudge/build/XhciNudge.kext/Contents/MacOS/XhciNudge
+          file AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep
+          lipo -archs XhciNudge/build/XhciNudge.kext/Contents/MacOS/XhciNudge | grep -x "x86_64"
+          lipo -archs AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep | grep -x "x86_64"
+
+          codesign --verify --deep --strict XhciNudge/build/XhciNudge.kext
+          codesign --verify --deep --strict AMDS0ixSleep/build/AMDS0ixSleep.kext
+
+          echo "=== Undefined symbols in XhciNudge ==="
+          nm -u XhciNudge/build/XhciNudge.kext/Contents/MacOS/XhciNudge
+          echo "=== Undefined symbols in AMDS0ixSleep ==="
+          nm -u AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep
+
+          echo "=== kextutil link diagnostics ==="
+          kextutil -n -t -z XhciNudge/build/XhciNudge.kext || true
+          kextutil -n -t -z -d .deps/lilu-bin/Lilu.kext AMDS0ixSleep/build/AMDS0ixSleep.kext || true
+
+      - name: Run C++17 unit tests on macOS x86_64
+        run: |
+          clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror \
+            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_macos
+          /tmp/test_amds0ix_macos
+
+      - name: Package release dist bundle & checksums
+        run: |
+          mkdir -p dist/ACPI
+          cp -R XhciNudge/build/XhciNudge.kext dist/
+          cp -R AMDS0ixSleep/build/AMDS0ixSleep.kext dist/
+          cp ACPI/SSDT-S0ix.aml ACPI/SSDT-ALIBFix.aml dist/ACPI/
+          cp README.md dist/
+          (cd dist && find . -type f ! -name SHA256SUMS.txt | sort | xargs shasum -a 256 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload compiled x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FA507XV-AMDS0ixSleep-x86_64
+          path: dist/
+          if-no-files-found: error

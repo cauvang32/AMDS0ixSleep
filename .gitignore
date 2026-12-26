@@ -1,0 +1,11 @@
+.deps/
+build/
+dist/
+backups/
+ocesp-backups/
+*.o
+*.aml.dsl
+/tmp/
+.DS_Store
+__pycache__/
+*.pyc
