@@ -106,6 +106,7 @@ chmod +x "${MOCK_VALIDATE_OK}" "${MOCK_VALIDATE_FAIL}"
 
 echo "=== Case 1: Fresh install onto mock OCESP ==="
 "${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --stage full \
     --dist "${MOCK_DIST}" \
     --mount-dir "${MOCK_ESP}" \
     --backup-root "${MOCK_BACKUPS}" \
@@ -138,6 +139,7 @@ PY
 
 echo "=== Case 2: Idempotent re-install preserves pristine backup & avoids duplicates ==="
 "${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --stage full \
     --dist "${MOCK_DIST}" \
     --mount-dir "${MOCK_ESP}" \
     --backup-root "${MOCK_BACKUPS}" \
@@ -161,6 +163,7 @@ PY
 echo "=== Case 3: Automatic rollback on ocvalidate failure ==="
 printf 'bad-v2' > "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep"
 if "${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --stage full \
     --dist "${MOCK_DIST}" \
     --mount-dir "${MOCK_ESP}" \
     --backup-root "${MOCK_BACKUPS}" \
@@ -181,12 +184,31 @@ EOF
 chmod +x "${MOCK_VALIDATE_PRE}"
 printf 'amds0ix-v110' > "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep"
 "${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --stage full \
     --dist "${MOCK_DIST}" \
     --mount-dir "${MOCK_ESP}" \
     --backup-root "${MOCK_BACKUPS}" \
     --ocvalidate "${MOCK_VALIDATE_PRE}"
 [[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep")" == "amds0ix-v110" ]]
 echo "PASS: Case 3b pre-existing issue tolerated"
+
+echo "=== Case 6: default kext stage leaves XhciNudge/ALIB/SSDT-S0ix untouched ==="
+"${REPO_DIR}/scripts/rollback-ocesp.sh" --mount-dir "${MOCK_ESP}" --backup-root "${MOCK_BACKUPS}" --ocvalidate "${MOCK_VALIDATE_OK}" >/dev/null
+"${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --dist "${MOCK_DIST}" --mount-dir "${MOCK_ESP}" \
+    --backup-root "${MOCK_BACKUPS}" --ocvalidate "${MOCK_VALIDATE_OK}" >/dev/null
+[[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge")" == "old-xhci" ]]
+[[ "$(cat "${MOCK_OC}/ACPI/SSDT-ALIBFix.aml")" == "old-alib" ]]
+[[ ! -e "${MOCK_OC}/ACPI/SSDT-S0ix.aml" ]]
+[[ -d "${MOCK_OC}/Kexts/AMDS0ixSleep.kext" ]]
+python3 - "${MOCK_OC}/config.plist" << 'PY'
+import plistlib, sys
+cfg = plistlib.load(open(sys.argv[1], "rb"))
+assert [e["Path"] for e in cfg["ACPI"]["Add"]] == ["SSDT-ALIBFix.aml"]
+x = [e for e in cfg["Kernel"]["Add"] if e["BundlePath"] == "XhciNudge.kext"][0]
+assert x["Enabled"] is False
+print("PASS: Case 6 kext stage")
+PY
 
 echo "=== Case 4: Full emergency rollback via rollback-ocesp.sh ==="
 "${REPO_DIR}/scripts/rollback-ocesp.sh" \

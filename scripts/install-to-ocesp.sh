@@ -16,9 +16,14 @@ OWNER_USER="${SUDO_USER:-${USER:-quocanh}}"
 BACKUP_ROOT="/home/${OWNER_USER}/FA507XV-Hackintosh/ocesp-backups"
 OCVALIDATE_BIN="/home/${OWNER_USER}/FA507XV-Hackintosh/downloads/OpenCore-1.0.8/Utilities/ocvalidate/ocvalidate.linux"
 MOUNT_DIR=""
+# --stage kext : ONLY AMDS0ixSleep.kext (default; safest, leaves XhciNudge/ALIB untouched)
+# --stage ssdt : kext + SSDT-S0ix.aml (deep-idle opt-in)
+# --stage full : everything incl. replacing XhciNudge/SSDT-ALIBFix (not recommended)
+STAGE="kext"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --stage) STAGE="$2"; shift 2 ;;
         --dist) DIST_DIR="$2"; shift 2 ;;
         --device) DEVICE="$2"; shift 2 ;;
         --ocvalidate) OCVALIDATE_BIN="$2"; shift 2 ;;
@@ -27,6 +32,8 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown flag: $1" >&2; exit 1 ;;
     esac
 done
+
+case "${STAGE}" in kext|ssdt|full) ;; *) echo "Bad --stage ${STAGE} (kext|ssdt|full)" >&2; exit 1 ;; esac
 
 if [[ -z "${MOUNT_DIR}" && ${EUID} -ne 0 ]]; then
     echo "Please run with sudo: sudo $0 [--dist <dir>]" >&2
@@ -135,29 +142,35 @@ fi
 
 # 2. Install SSDTs and Kexts
 mkdir -p "${OC_DIR}/ACPI" "${OC_DIR}/Kexts"
-cp -f --no-preserve=all "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
-cp -f --no-preserve=all "${SSDT_S0IX}" "${OC_DIR}/ACPI/SSDT-S0ix.aml"
-
-rm -rf "${OC_DIR}/Kexts/XhciNudge.kext" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
-copy_tree_fat_safe "${XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
+if [[ "${STAGE}" != "kext" ]]; then
+    cp -f --no-preserve=all "${SSDT_S0IX}" "${OC_DIR}/ACPI/SSDT-S0ix.aml"
+fi
+rm -rf "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
 copy_tree_fat_safe "${AMDS0IX_KEXT}" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
+if [[ "${STAGE}" == "full" ]]; then
+    cp -f --no-preserve=all "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
+    rm -rf "${OC_DIR}/Kexts/XhciNudge.kext"
+    copy_tree_fat_safe "${XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
+fi
 
 # 3. Update config.plist idempotently via plistlib
-python3 - "${OC_DIR}/config.plist" << 'PY'
+python3 - "${OC_DIR}/config.plist" "${STAGE}" << 'PY'
 import plistlib
 import sys
 
 cfg_path = sys.argv[1]
+stage = sys.argv[2]
 with open(cfg_path, "rb") as f:
     cfg = plistlib.load(f)
 
 acpi_add = cfg["ACPI"]["Add"]
 acpi_add = [e for e in acpi_add if e.get("Path") != "SSDT-S0ix.aml"]
-acpi_add.append({
+if stage != "kext":
+  acpi_add.append({
     "Comment": "Enable Darwin _SB.LPS0 S0ix deep-idle support",
     "Enabled": True,
     "Path": "SSDT-S0ix.aml",
-})
+  })
 cfg["ACPI"]["Add"] = acpi_add
 
 kernel_add = cfg["Kernel"]["Add"]
@@ -176,7 +189,8 @@ inserted = False
 out_list = []
 for e in kernel_add:
     if e.get("BundlePath") == "XhciNudge.kext":
-        e["Enabled"] = True
+        if stage == "full":
+            e["Enabled"] = True
     out_list.append(e)
     if e.get("BundlePath") == "Lilu.kext" and not inserted:
         out_list.append(new_entry)
