@@ -9,7 +9,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPS_DIR="${SCRIPT_DIR}/.deps"
 MACKERNEL_DIR="${MACKERNEL_SDK:-${DEPS_DIR}/MacKernelSDK}"
-LILU_VER="${LILU_VERSION:-1.7.3}"
+LILU_VER="${LILU_VERSION:-1.7.2}"
 
 mkdir -p "${DEPS_DIR}"
 
