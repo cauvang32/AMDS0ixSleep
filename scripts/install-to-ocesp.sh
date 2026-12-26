@@ -126,6 +126,13 @@ rollback_now() {
     exit 1
 }
 
+# Baseline ocvalidate on the ORIGINAL config, so pre-existing issues in the
+# user's config are reported but only NEW issues caused by this install roll back.
+BASELINE_ISSUES="$(mktemp)"
+if [[ -x "${OCVALIDATE_BIN}" ]]; then
+    "${OCVALIDATE_BIN}" "${OC_DIR}/config.plist" 2>&1 | grep -E '^OC[A-Z]*:' | sort -u > "${BASELINE_ISSUES}" || true
+fi
+
 # 2. Install SSDTs and Kexts
 mkdir -p "${OC_DIR}/ACPI" "${OC_DIR}/Kexts"
 cp -f --no-preserve=all "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
@@ -193,10 +200,24 @@ PY
 # 4. Validate modified config.plist before finishing
 if [[ -x "${OCVALIDATE_BIN}" ]]; then
     echo "Running ocvalidate: ${OCVALIDATE_BIN}"
-    if ! "${OCVALIDATE_BIN}" "${OC_DIR}/config.plist"; then
-        rollback_now
+    AFTER_OUT="$(mktemp)"
+    AFTER_RC=0
+    "${OCVALIDATE_BIN}" "${OC_DIR}/config.plist" > "${AFTER_OUT}" 2>&1 || AFTER_RC=$?
+    cat "${AFTER_OUT}"
+    NEW_ISSUES="$(grep -E '^OC[A-Z]*:' "${AFTER_OUT}" | sort -u | comm -13 "${BASELINE_ISSUES}" - || true)"
+    if [[ ${AFTER_RC} -ne 0 ]]; then
+        if [[ -n "${NEW_ISSUES}" || ! -s "${BASELINE_ISSUES}" ]]; then
+            echo "ocvalidate found NEW issues:" >&2
+            echo "${NEW_ISSUES}" >&2
+            rm -f "${AFTER_OUT}" "${BASELINE_ISSUES}"
+            rollback_now
+        fi
+        echo "Note: ocvalidate reports only PRE-EXISTING issues from your original config.plist (not caused by this install):"
+        cat "${BASELINE_ISSUES}"
     fi
+    rm -f "${AFTER_OUT}" "${BASELINE_ISSUES}"
 else
+    rm -f "${BASELINE_ISSUES}"
     echo "Note: ocvalidate not found at ${OCVALIDATE_BIN}; skipping OpenCore lint."
 fi
 

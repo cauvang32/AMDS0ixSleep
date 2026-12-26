@@ -96,8 +96,11 @@ exit 0
 EOF
 cat > "${MOCK_VALIDATE_FAIL}" << 'EOF'
 #!/usr/bin/env bash
-echo "Mock validation failure!" >&2
-exit 1
+if grep -q bad-v2 "$(dirname "$1")/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep" 2>/dev/null; then
+    echo "OCK: mock new issue" >&2
+    exit 1
+fi
+exit 0
 EOF
 chmod +x "${MOCK_VALIDATE_OK}" "${MOCK_VALIDATE_FAIL}"
 
@@ -167,6 +170,23 @@ if "${REPO_DIR}/scripts/install-to-ocesp.sh" \
 fi
 [[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep")" == "amds0ix-v110" ]]
 echo "PASS: Case 3 auto-rollback assertions"
+
+echo "=== Case 3b: Pre-existing ocvalidate issue must NOT block install ==="
+MOCK_VALIDATE_PRE="${TMP_ROOT}/ocvalidate-pre"
+cat > "${MOCK_VALIDATE_PRE}" << 'EOF'
+#!/usr/bin/env bash
+echo "OCS: No type match for Debug at 2 index" >&2
+exit 1
+EOF
+chmod +x "${MOCK_VALIDATE_PRE}"
+printf 'amds0ix-v110' > "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep"
+"${REPO_DIR}/scripts/install-to-ocesp.sh" \
+    --dist "${MOCK_DIST}" \
+    --mount-dir "${MOCK_ESP}" \
+    --backup-root "${MOCK_BACKUPS}" \
+    --ocvalidate "${MOCK_VALIDATE_PRE}"
+[[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep")" == "amds0ix-v110" ]]
+echo "PASS: Case 3b pre-existing issue tolerated"
 
 echo "=== Case 4: Full emergency rollback via rollback-ocesp.sh ==="
 "${REPO_DIR}/scripts/rollback-ocesp.sh" \
