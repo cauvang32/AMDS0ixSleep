@@ -1,28 +1,29 @@
-name: CI Build & Test (x86_64 macOS Kexts + ACPI + Unit Tests)
+name: CI Build, Verification & Release
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
 
 jobs:
   linux-acpi-and-unit-tests:
-    name: Linux ACPICA, Script & C++ Core Unit Tests
+    name: Linux ACPICA, ShellCheck, E2E Scripts & Dual-Compiler Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ACPICA tools (iasl) & g++
+      - name: Install ACPICA (iasl), g++, clang & shellcheck
         run: |
           sudo apt-get update
-          sudo apt-get install -y acpica-tools g++
+          sudo apt-get install -y acpica-tools g++ clang shellcheck
 
       - name: Verify pure-Python AML builder & checksums
         run: python3 ACPI/build_aml.py --verify
 
-      - name: Verify ACPICA iasl compile & disassemble round-trip
+      - name: Verify ACPICA iasl compile & disassemble round-trip + assertions
         run: |
           mkdir -p /tmp/acpi-test
           cp ACPI/SSDT-ALIBFix.dsl ACPI/SSDT-S0ix.dsl ACPI/SSDT-ALIBFix.aml ACPI/SSDT-S0ix.aml /tmp/acpi-test/
@@ -30,21 +31,31 @@ jobs:
           iasl -ve /tmp/acpi-test/SSDT-S0ix.dsl
           iasl -d /tmp/acpi-test/SSDT-ALIBFix.aml
           iasl -d /tmp/acpi-test/SSDT-S0ix.aml
+          grep -q 'Method (ALIB, 2, NotSerialized)' /tmp/acpi-test/SSDT-ALIBFix.dsl
+          grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-ALIBFix.dsl
+          grep -q 'Return (\\_SB.XLIB (Arg0, Arg1))' /tmp/acpi-test/SSDT-ALIBFix.dsl
+          grep -q 'Method (LPS0, 0, NotSerialized)' /tmp/acpi-test/SSDT-S0ix.dsl
+          grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-S0ix.dsl
           cat /tmp/acpi-test/SSDT-ALIBFix.dsl
           cat /tmp/acpi-test/SSDT-S0ix.dsl
 
-      - name: Run C++17 unit tests with ASan + UBSan
+      - name: Run C++17 unit tests under g++ AND clang++ (ASan + UBSan)
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix
-          /tmp/test_amds0ix
+            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_gcc
+          /tmp/test_amds0ix_gcc
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_clang
+          /tmp/test_amds0ix_clang
 
-      - name: Validate shell scripts & Info.plist files
+      - name: ShellCheck & syntax-lint all scripts and Info.plists
         run: |
-          bash -n XhciNudge/build.sh
-          bash -n AMDS0ixSleep/build.sh
-          bash -n scripts/install-to-ocesp.sh
-          bash -n scripts/rollback-ocesp.sh
+          shellcheck \
+            XhciNudge/build.sh \
+            AMDS0ixSleep/build.sh \
+            scripts/install-to-ocesp.sh \
+            scripts/rollback-ocesp.sh \
+            tests/test_ocesp_scripts.sh
           python3 - << 'PY'
           import plistlib
           for p in ["XhciNudge/Info.plist", "AMDS0ixSleep/Info.plist"]:
@@ -54,8 +65,19 @@ jobs:
               print("Plist OK:", p, d["CFBundleIdentifier"], d["CFBundleVersion"])
           PY
 
+      - name: Run OCESP install & rollback end-to-end tests
+        run: |
+          chmod +x scripts/*.sh tests/test_ocesp_scripts.sh
+          ./tests/test_ocesp_scripts.sh
+
+      - name: Verify MIT LICENSE & README present
+        run: |
+          test -s LICENSE
+          grep -q "MIT License" LICENSE
+          test -s README.md
+
   macos-x86_64-build-and-test:
-    name: macOS x86_64 Build & Kext Link Test
+    name: macOS x86_64 Build, Mach-O Symbol Gate & Package
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
@@ -91,7 +113,7 @@ jobs:
           chmod +x AMDS0ixSleep/build.sh
           ./AMDS0ixSleep/build.sh
 
-      - name: Verify Mach-O architecture, Info.plist, codesign & kernel linking
+      - name: Verify Info.plist, Mach-O x86_64 architecture, codesign & kernel/Lilu symbol gate
         run: |
           plutil -lint XhciNudge/build/XhciNudge.kext/Contents/Info.plist
           plutil -lint AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/Info.plist
@@ -104,34 +126,105 @@ jobs:
           codesign --verify --deep --strict XhciNudge/build/XhciNudge.kext
           codesign --verify --deep --strict AMDS0ixSleep/build/AMDS0ixSleep.kext
 
-          echo "=== Undefined symbols in XhciNudge ==="
-          nm -u XhciNudge/build/XhciNudge.kext/Contents/MacOS/XhciNudge
-          echo "=== Undefined symbols in AMDS0ixSleep ==="
-          nm -u AMDS0ixSleep/build/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep
+          python3 tests/verify_kext_macho.py \
+            --xhcinudge XhciNudge/build/XhciNudge.kext \
+            --amds0ixsleep AMDS0ixSleep/build/AMDS0ixSleep.kext \
+            --lilu-bin .deps/lilu-bin/Lilu.kext/Contents/MacOS/Lilu
 
-          echo "=== kextutil link diagnostics ==="
-          kextutil -n -t -z XhciNudge/build/XhciNudge.kext || true
-          kextutil -n -t -z -d .deps/lilu-bin/Lilu.kext AMDS0ixSleep/build/AMDS0ixSleep.kext || true
-
-      - name: Run C++17 unit tests on macOS x86_64
+      - name: Run C++17 unit tests on macOS x86_64 (ASan + UBSan)
         run: |
-          clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror \
+          clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_macos
           /tmp/test_amds0ix_macos
 
-      - name: Package release dist bundle & checksums
+      - name: Package dist bundle, release zip & SHA256SUMS
         run: |
-          mkdir -p dist/ACPI
+          TAG_NAME="${GITHUB_REF_NAME:-main}"
+          SAFE_TAG="${TAG_NAME//\//-}"
+          mkdir -p dist/ACPI dist/scripts release-assets
           cp -R XhciNudge/build/XhciNudge.kext dist/
           cp -R AMDS0ixSleep/build/AMDS0ixSleep.kext dist/
           cp ACPI/SSDT-S0ix.aml ACPI/SSDT-ALIBFix.aml dist/ACPI/
-          cp README.md dist/
+          cp scripts/install-to-ocesp.sh scripts/rollback-ocesp.sh dist/scripts/
+          cp LICENSE README.md dist/
           (cd dist && find . -type f ! -name SHA256SUMS.txt | sort | xargs shasum -a 256 > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Upload compiled x86_64 artifact
+          ZIP_NAME="FA507XV-AMDS0ixSleep-${SAFE_TAG}-x86_64.zip"
+          (cd dist && zip -r -y "../release-assets/${ZIP_NAME}" .)
+          (cd release-assets && shasum -a 256 "${ZIP_NAME}" > SHA256SUMS.txt)
+          ls -lh release-assets/
+
+      - name: Upload compiled dist artifact
         uses: actions/upload-artifact@v4
         with:
           name: FA507XV-AMDS0ixSleep-x86_64
           path: dist/
           if-no-files-found: error
+
+      - name: Upload GitHub Release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [ linux-acpi-and-unit-tests, macos-x86_64-build-and-test ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release assets artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+
+      - name: Verify zip checksum
+        run: |
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -la release-assets/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="/tmp/release-notes.md"
+          cat > "${NOTES_FILE}" << EOF
+          ## AMDS0ixSleep ${TAG} (MIT License)
+
+          Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
+
+          ### Included in this release zip
+          - \`AMDS0ixSleep.kext\` (\`v1.1.0\`) — Lilu plugin routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\`, Phoenix PMC \`SMU_MSG_OS_HINT\`, hardware S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), and bag-safe RTC/IRQ wake filters
+          - \`XhciNudge.kext\` (\`v1.1.0\`) — Synchronous \`registerPrioritySleepWakeInterest\` sleep/wake pause patch
+          - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` (\`_OSI("Darwin")\`)
+          - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
+          - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Automatic \`OC-PRISTINE-BACKUP\` + 1-command Ubuntu recovery
+          - \`LICENSE\` (MIT), \`README.md\`, and \`SHA256SUMS.txt\`
+
+          ### CI Verification Passed
+          - \`ubuntu-latest\`: ACPICA \`iasl -ve\` & \`iasl -d\` round-trip, dual-compiler (\`g++\` & \`clang++\`) C++17 ASan+UBSan unit tests, \`shellcheck\`, and E2E \`OCESP\` install/rollback test suite
+          - \`macos-15-intel\`: \`x86_64\` \`MacKernelSDK\` + \`Lilu 1.7.2\` build, \`plutil -lint\`, \`codesign --verify\`, Mach-O symbol gate (\`verify_kext_macho.py\`), and macOS \`x86_64\` ASan+UBSan unit tests
+
+          ### Quick SHA-256
+          \`\`\`
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "AMDS0ixSleep ${TAG} (FA507XV x86_64 + MIT)" \
+              --notes-file "${NOTES_FILE}"
+          fi
