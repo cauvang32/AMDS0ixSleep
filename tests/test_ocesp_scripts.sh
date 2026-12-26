@@ -7,11 +7,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+ESP_DIR_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --esp-dir) ESP_DIR_ARG="$2"; shift 2 ;;
+        *) echo "Unknown flag: $1" >&2; exit 1 ;;
+    esac
+done
+
 TMP_ROOT="$(mktemp -d /tmp/amds0ix-ocesp-e2e.XXXXXX)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
 MOCK_DIST="${TMP_ROOT}/dist"
-MOCK_ESP="${TMP_ROOT}/esp"
+if [[ -n "${ESP_DIR_ARG}" ]]; then
+    MOCK_ESP="${ESP_DIR_ARG}"
+    rm -rf "${MOCK_ESP}/EFI"
+else
+    MOCK_ESP="${TMP_ROOT}/esp"
+fi
 MOCK_BACKUPS="${TMP_ROOT}/backups"
 MOCK_OC="${MOCK_ESP}/EFI/OC"
 MOCK_VALIDATE_OK="${TMP_ROOT}/ocvalidate-ok"
@@ -19,22 +32,32 @@ MOCK_VALIDATE_FAIL="${TMP_ROOT}/ocvalidate-fail"
 
 mkdir -p \
     "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/MacOS" \
+    "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/_CodeSignature" \
     "${MOCK_DIST}/XhciNudge.kext/Contents/MacOS" \
+    "${MOCK_DIST}/XhciNudge.kext/Contents/_CodeSignature" \
     "${MOCK_DIST}/ACPI" \
     "${MOCK_OC}/ACPI" \
     "${MOCK_OC}/Kexts/Lilu.kext/Contents/MacOS" \
-    "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS"
+    "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS" \
+    "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/_CodeSignature"
 
 printf 'amds0ix-v110' > "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep"
+printf 'amds0ix-sig' > "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/_CodeSignature/CodeResources"
 cp "${REPO_DIR}/AMDS0ixSleep/Info.plist" "${MOCK_DIST}/AMDS0ixSleep.kext/Contents/Info.plist"
 printf 'xhci-v110' > "${MOCK_DIST}/XhciNudge.kext/Contents/MacOS/XhciNudge"
+printf 'xhci-sig' > "${MOCK_DIST}/XhciNudge.kext/Contents/_CodeSignature/CodeResources"
 cp "${REPO_DIR}/XhciNudge/Info.plist" "${MOCK_DIST}/XhciNudge.kext/Contents/Info.plist"
 cp "${REPO_DIR}/ACPI/SSDT-S0ix.aml" "${MOCK_DIST}/ACPI/SSDT-S0ix.aml"
 cp "${REPO_DIR}/ACPI/SSDT-ALIBFix.aml" "${MOCK_DIST}/ACPI/SSDT-ALIBFix.aml"
 
+if [[ ${EUID} -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    chown -R "${SUDO_USER}:${SUDO_USER}" "${MOCK_DIST}"
+fi
+
 # Seed realistic pristine EFI/OC
 printf 'old-alib' > "${MOCK_OC}/ACPI/SSDT-ALIBFix.aml"
 printf 'old-xhci' > "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge"
+printf 'old-xhci-sig' > "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/_CodeSignature/CodeResources"
 printf 'lilu-bin' > "${MOCK_OC}/Kexts/Lilu.kext/Contents/MacOS/Lilu"
 
 python3 - "${MOCK_OC}/config.plist" << 'PY'
@@ -157,4 +180,22 @@ cmp -s "${MOCK_OC}/config.plist" "${TMP_ROOT}/pristine.config.plist"
 [[ ! -e "${MOCK_OC}/Kexts/AMDS0ixSleep.kext" ]]
 [[ ! -e "${MOCK_OC}/ACPI/SSDT-S0ix.aml" ]]
 echo "PASS: Case 4 full rollback assertions"
+
+echo "=== Case 5: Rollback from Linux-side backup onto ESP ==="
+LATEST_LINUX_BACKUP="$(find "${MOCK_BACKUPS}" -mindepth 4 -maxdepth 4 -type d -name AMDS0ixSleep.kext | sort | head -n 1)"
+[[ -n "${LATEST_LINUX_BACKUP}" ]]
+LATEST_LINUX_BACKUP="${LATEST_LINUX_BACKUP%/Kexts/AMDS0ixSleep.kext}"
+[[ -n "${LATEST_LINUX_BACKUP}" ]]
+"${REPO_DIR}/scripts/rollback-ocesp.sh" \
+    --from "${LATEST_LINUX_BACKUP}" \
+    --mount-dir "${MOCK_ESP}" \
+    --backup-root "${MOCK_BACKUPS}" \
+    --ocvalidate "${MOCK_VALIDATE_OK}"
+
+[[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep")" == "amds0ix-v110" ]]
+[[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/_CodeSignature/CodeResources")" == "amds0ix-sig" ]]
+[[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge")" == "xhci-v110" ]]
+[[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/_CodeSignature/CodeResources")" == "xhci-sig" ]]
+cmp -s "${MOCK_OC}/ACPI/SSDT-S0ix.aml" "${REPO_DIR}/ACPI/SSDT-S0ix.aml"
+echo "PASS: Case 5 Linux-backup rollback assertions"
 echo "ALL OCESP SCRIPT E2E TESTS PASSED"

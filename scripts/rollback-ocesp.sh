@@ -79,11 +79,17 @@ if [[ -z "${FROM_DIR}" || ! -f "${FROM_DIR}/config.plist" ]]; then
     exit 1
 fi
 
+copy_tree_fat_safe() {
+    local src="$1"
+    local dst="$2"
+    mkdir -p "${dst}"
+    cp -rL --no-preserve=all "${src}/." "${dst}/"
+}
+
 echo "Restoring ${OC_DIR} from ${FROM_DIR}..."
 STAGE_NEW="${MOUNT_DIR}/EFI/OC.restore.tmp"
 rm -rf "${STAGE_NEW}"
-mkdir -p "${STAGE_NEW}"
-cp -a "${FROM_DIR}/." "${STAGE_NEW}/"
+copy_tree_fat_safe "${FROM_DIR}" "${STAGE_NEW}"
 rm -rf "${OC_DIR}"
 mv "${STAGE_NEW}" "${OC_DIR}"
 

@@ -93,11 +93,18 @@ OC_DIR="${MOUNT_DIR}/EFI/OC"
     exit 1
 }
 
+copy_tree_fat_safe() {
+    local src="$1"
+    local dst="$2"
+    mkdir -p "${dst}"
+    cp -rL --no-preserve=all "${src}/." "${dst}/"
+}
+
 # 1. Create Pristine backup on OCESP (once) + Timestamped backup on Linux drive
 PRISTINE_DIR="${MOUNT_DIR}/EFI/OC-PRISTINE-BACKUP"
 if [[ ! -d "${PRISTINE_DIR}" ]]; then
     echo "Creating pristine backup on OCESP: ${PRISTINE_DIR}"
-    cp -a "${OC_DIR}" "${PRISTINE_DIR}"
+    copy_tree_fat_safe "${OC_DIR}" "${PRISTINE_DIR}"
 else
     echo "Pristine backup already exists at ${PRISTINE_DIR} (preserved)."
 fi
@@ -105,8 +112,7 @@ fi
 TS="$(date +%Y%m%d-%H%M%S)"
 mkdir -p "${BACKUP_ROOT}"
 DISK_BACKUP="$(mktemp -d "${BACKUP_ROOT}/${TS}.XXXXXX")"
-mkdir -p "${DISK_BACKUP}/OC"
-cp -a "${OC_DIR}/." "${DISK_BACKUP}/OC/"
+copy_tree_fat_safe "${OC_DIR}" "${DISK_BACKUP}/OC"
 if [[ ${EUID} -eq 0 && -n "${SUDO_USER:-}" ]]; then
     chown -R "${SUDO_USER}:${SUDO_USER}" "${BACKUP_ROOT}"
 fi
@@ -115,20 +121,19 @@ echo "Created Linux-side backup: ${DISK_BACKUP}/OC"
 rollback_now() {
     echo "Validation failed! Rolling back ${OC_DIR} from ${DISK_BACKUP}/OC..." >&2
     rm -rf "${OC_DIR}"
-    mkdir -p "${OC_DIR}"
-    cp -a "${DISK_BACKUP}/OC/." "${OC_DIR}/"
+    copy_tree_fat_safe "${DISK_BACKUP}/OC" "${OC_DIR}"
     sync || true
     exit 1
 }
 
 # 2. Install SSDTs and Kexts
 mkdir -p "${OC_DIR}/ACPI" "${OC_DIR}/Kexts"
-cp -f "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
-cp -f "${SSDT_S0IX}" "${OC_DIR}/ACPI/SSDT-S0ix.aml"
+cp -f --no-preserve=all "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
+cp -f --no-preserve=all "${SSDT_S0IX}" "${OC_DIR}/ACPI/SSDT-S0ix.aml"
 
 rm -rf "${OC_DIR}/Kexts/XhciNudge.kext" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
-cp -a "${XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
-cp -a "${AMDS0IX_KEXT}" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
+copy_tree_fat_safe "${XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
+copy_tree_fat_safe "${AMDS0IX_KEXT}" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
 
 # 3. Update config.plist idempotently via plistlib
 python3 - "${OC_DIR}/config.plist" << 'PY'
