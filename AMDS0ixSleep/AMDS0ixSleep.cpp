@@ -804,7 +804,7 @@ static void dictSetBool(OSDictionary *dict, const char *key, bool val) {
 }
 
 static void populateHwTelemetryDict(OSDictionary *dict) {
-    if (OSString *verStr = OSString::withCString("1.4.0")) {
+    if (OSString *verStr = OSString::withCString("1.4.1")) {
         dict->setObject("Version", verStr);
         verStr->release();
     }
@@ -1519,6 +1519,9 @@ bool AMDS0ixPlatformAction::start(IOService *provider) {
     setProperty("IOPlatformWakeAction", 0x8000ULL, 32);
     __atomic_store_n(&gPlatformActionsRegistered, true, __ATOMIC_RELEASE);
     registerService();
+    if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 2) {
+        (void)publishBootTelemetry();
+    }
     SYSLOG("amds0ix", "AMDS0ixPlatformAction registered IOPlatformSleepAction/WakeAction (prio=0x8000)");
     return true;
 }

@@ -6,17 +6,18 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.4.0`)
+## Components & Features (`v1.4.1`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
-2. **`ACPI/SSDT-FA507XV-Wake.aml` (`PRW0` S0 Wake GPE)**
-   - Adds Darwin-only `PRW0 = Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatform` publishes `acpi-wake-s0-gpe` and arms EC `GPE 0x04` during S0ix sleep.
+2. **`ACPI/SSDT-FA507XV-Wake.aml` (`_PRW` + `PRW0` Wake GPE)**
+   - Adds `_PRW = Package (2) { 0x04, 0x03 }` and `PRW0 = Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatformExpert::initDevicePowerManagement` passes its `_PRW` gate, publishes `acpi-wake-gpe` + `acpi-wake-s0-gpe`, and arms EC `GPE 0x04` during S0ix sleep.
 3. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.4.0 — Lilu Plugin)**
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.4.1 — Lilu Plugin)**
+   - **What's New in `v1.4.1`:** Fixes `AppleACPIPlatformExpert::initDevicePowerManagement` skipping `PRW0` when `_PRW` is absent (now declares both `_PRW` and `PRW0` on `\_SB.LID0` & `\_SB.PWRB`), and refreshes `AMDS0ixTelemetry` immediately in `AMDS0ixPlatformAction::start()` so `PlatformActionsRegistered=Yes` is always reported.
    - **Sleep State Routing:** Remaps sleep types `1, 2, 3, 7` from `S3` to `S0` (`_acpi_idle_kernel`, 64-bit long mode without real-mode BIOS S3 FACS wake vector) while keeping S4/S5 shutdown untouched.
    - **Deadlock-Free EC Modern Standby Control (`AMDS0ixPlatformAction`):** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit inside XNU's `IOPlatformSleepAction` / `IOPlatformWakeAction` (while all 16 CPUs are online and `AppleACPIEC` is alive) instead of inside `sleepPlatform()`, and publishes telemetry 500 ms post-wake.
    - **IOAPIC Wake Routing (`SCI` + AMD `GPIO IRQ 7`):** Ensures `FADT.sciInterrupt` and `pinctrl_amd` (`IRQ 7`) IOAPIC redirection entries with valid vectors (`0x20..0xEF`) are unmasked and routed to BSP during `_pmCPUHalt(3)` and restored cleanly on exit.
