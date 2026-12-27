@@ -206,9 +206,23 @@ if not any(a.startswith("amds0ixdbg") or a == "-amds0ixdbg" for a in args):
     args.append("amds0ixdbg=1")
 nvram_add["boot-args"] = " ".join(args)
 
+misc = cfg.setdefault("Misc", {})
+if not isinstance(misc.get("Debug"), dict):
+    misc["Debug"] = {
+        "AppleDebug": False,
+        "ApplePanic": False,
+        "DisableWatchDog": True,
+        "DisplayDelay": 0,
+        "DisplayLevel": 2147483650,
+        "LogModules": "*",
+        "SysReport": False,
+        "Target": 0,
+    }
+    print("Note: repaired corrupted Misc -> Debug (was non-dict) into valid OpenCore 1.0.8 Debug dictionary.")
+
 with open(cfg_path, "wb") as f:
     plistlib.dump(cfg, f, sort_keys=False)
-print("Updated config.plist successfully.")
+print(f"Updated config.plist successfully (stage={stage}).")
 PY
 
 # 4. Validate modified config.plist before finishing
@@ -240,7 +254,7 @@ if [[ ${CREATED_TEMP_MOUNT} -eq 1 ]]; then
 fi
 
 echo "================================================================="
-echo "Installation to OCESP complete!"
+echo "Installation to OCESP complete! (stage=${STAGE})"
 echo "If macOS ever fails to boot or sleep:"
 echo "  Quickest: At OpenCore picker, press Space / add '-amds0ixoff'"
 echo "  Full:     Boot Ubuntu and run: sudo ${SCRIPT_DIR}/rollback-ocesp.sh"

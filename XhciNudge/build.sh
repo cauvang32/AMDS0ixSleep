@@ -45,6 +45,19 @@ cp "${SCRIPT_DIR}/Info.plist" "${OUT_KEXT}/Contents/Info.plist"
 
 echo "Building XhciNudge.kext (x86_64) using MacKernelSDK: ${MACKERNEL_DIR}"
 
+xcrun clang \
+    -arch x86_64 \
+    -target x86_64-apple-macos11.0 \
+    -mkernel \
+    -O2 \
+    -fapple-kext \
+    -isysroot "${SDK_ROOT}" \
+    -I"${MACKERNEL_DIR}/Headers" \
+    "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}" \
+    -D__KERNEL__ -DKERNEL \
+    -c "${SCRIPT_DIR}/kmod_info.c" \
+    -o "${OBJ_DIR}/kmod_info.o"
+
 xcrun clang++ \
     -arch x86_64 \
     -target x86_64-apple-macos11.0 \
@@ -69,8 +82,9 @@ xcrun clang++ \
     -nostdlib \
     -isysroot "${SDK_ROOT}" \
     -Xlinker -kext \
-    "${LINK_FLAGS[@]}" \
+    "${OBJ_DIR}/kmod_info.o" \
     "${OBJ_DIR}/XhciNudge.o" \
+    "${LINK_FLAGS[@]}" \
     -o "${OUT_KEXT}/Contents/MacOS/XhciNudge"
 
 chmod +x "${OUT_KEXT}/Contents/MacOS/XhciNudge"

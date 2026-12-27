@@ -76,6 +76,9 @@ cfg = {
             {"BundlePath": "XhciNudge.kext", "Enabled": False},
         ]
     },
+    "Misc": {
+        "Debug": 64
+    },
     "NVRAM": {
         "Add": {
             "7C436110-AB2A-4BBB-A880-FE41995C9F82": {
@@ -134,6 +137,9 @@ assert cfg["Kernel"]["Add"][2]["Enabled"] is True
 
 args = cfg["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"].split()
 assert "amds0ixdbg=1" in args, f"Missing debug arg: {args}"
+assert isinstance(cfg["Misc"]["Debug"], dict) and cfg["Misc"]["Debug"]["Target"] == 0, (
+    f"Misc->Debug not repaired: {cfg['Misc']['Debug']}"
+)
 print("PASS: Case 1 fresh install assertions")
 PY
 

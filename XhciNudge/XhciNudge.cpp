@@ -38,7 +38,7 @@ constexpr uint32_t kPciClassXhci     = 0x0C033000U;
 struct XhciController {
     IOPCIDevice *dev;
     IOMemoryMap *bar0Map;
-    volatile uint32_t *bar0Va;
+    volatile uint8_t *opRegsVa;
     uint8_t msiCapOff;
     uint8_t pmCapOff;
 };
@@ -125,8 +125,8 @@ static void releaseControllers() {
     for (uint32_t i = 0; i < gCtlCount && i < kMaxControllers; ++i) {
         if (gCtl[i].bar0Map != nullptr) {
             gCtl[i].bar0Map->release();
-            gCtl[i].bar0Map = nullptr;
-            gCtl[i].bar0Va  = nullptr;
+            gCtl[i].bar0Map  = nullptr;
+            gCtl[i].opRegsVa = nullptr;
         }
         if (gCtl[i].dev != nullptr) {
             gCtl[i].dev->release();
@@ -191,7 +191,13 @@ static void scanControllers() {
         IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
         if (map != nullptr) {
             slot.bar0Map = map;
-            slot.bar0Va  = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+            if (map->getLength() >= 0x101U) {
+                uint8_t *capBase = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+                const uint8_t capLen = *reinterpret_cast<const volatile uint8_t *>(capBase);
+                if (capLen <= 0xFEU) {
+                    slot.opRegsVa = capBase + capLen;
+                }
+            }
         }
         gCtlCount++;
     }
@@ -202,7 +208,7 @@ static void refreshTargets() {
     uint32_t found = 0;
     for (uint32_t i = 0; i < gCtlCount && i < kMaxControllers; ++i) {
         XhciController &c = gCtl[i];
-        if (c.dev == nullptr || c.msiCapOff == 0 || c.bar0Va == nullptr) {
+        if (c.dev == nullptr || c.msiCapOff == 0 || c.opRegsVa == nullptr) {
             continue;
         }
 
@@ -227,14 +233,15 @@ static void refreshTargets() {
             continue; // MSI not enabled
         }
 
-        if ((c.bar0Va[1] & 0x1U) != 0) {
+        // Check USBSTS.HCHalted (opRegs + 0x04, bit 0)
+        if ((*reinterpret_cast<volatile uint32_t *>(c.opRegsVa + 4U) & 0x1U) != 0) {
             continue;
         }
 
         const uint32_t msgAddr = c.dev->extendedConfigRead32(c.msiCapOff + 4);
         const uint8_t  is64    = (msiCtrl >> 7) & 0x1U;
         const uint32_t dataOff = c.msiCapOff + 8U + (is64 * 4U);
-        const uint32_t msgData = c.dev->extendedConfigRead32(dataOff);
+        const uint16_t msgData = c.dev->extendedConfigRead16(dataOff);
 
         if ((msgAddr & 0xFFF00000U) != kLapicPhysBase) {
             continue;
@@ -403,7 +410,7 @@ bool XhciNudge::start(IOService *provider) {
         IOLog("XhciNudge: warning - could not register sleep/wake notifier\n");
     }
 
-    IOLog("XhciNudge: 1.1 (sleep-aware) nudging XHCI controllers every %u ms (%s)\n",
+    IOLog("XhciNudge: 1.2 (sleep-aware) nudging XHCI controllers every %u ms (%s)\n",
           gIntervalMs, gX2apic ? "x2apic" : "xapic");
 
     thread_call_enter(gCall);

@@ -100,8 +100,10 @@ static inline void doMwait(uint32_t hintEax, uint32_t ecxExt) {
 
 static Config gCfg {};
 
-static volatile uint8_t gHwReady = 0;
-static volatile bool    gInS0ix  = false;
+static volatile uint8_t gHwReady   = 0;
+static volatile bool    gInS0ix    = false;
+static volatile bool    gHaltArmed = false;
+static uint32_t         gSleepCount = 0;
 
 // Cacheline-aligned scratch word for MONITOR/MWAIT
 alignas(64) static volatile uint32_t gMwaitLine = 0;
@@ -452,6 +454,8 @@ static bool initPmcMailbox() {
     return ok;
 }
 
+static void publishBootTelemetry();
+
 static void initHardwareOnce() {
     uint8_t expected = 0;
     if (!__atomic_compare_exchange_n(&gHwReady, &expected, 1, false,
@@ -522,6 +526,7 @@ static void initHardwareOnce() {
            gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0);
 
     __atomic_store_n(&gHwReady, 2, __ATOMIC_RELEASE);
+    publishBootTelemetry();
 }
 
 static void deferredInitCallback(thread_call_param_t, thread_call_param_t) {
@@ -579,10 +584,55 @@ static void dictSetU64(OSDictionary *dict, const char *key, uint64_t val, unsign
     }
 }
 
+static void dictSetBool(OSDictionary *dict, const char *key, bool val) {
+    dict->setObject(key, val ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+static void populateHwTelemetryDict(OSDictionary *dict) {
+    if (OSString *verStr = OSString::withCString("1.2.0")) {
+        dict->setObject("Version", verStr);
+        verStr->release();
+    }
+    dictSetBool(dict, "HwReady", (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 2));
+    dictSetBool(dict, "PmcMapped", (gPmcVa != nullptr));
+    dictSetBool(dict, "MetricsMapped", (gSmuMetricsVa != nullptr));
+    dictSetU64(dict, "SmuVersion", gSmuVersion, 32);
+    dictSetU64(dict, "ActiveConstraints", gActiveConstraints, 32);
+    dictSetBool(dict, "PepFound", (gPepDev != nullptr));
+    dictSetU64(dict, "MsftMask", gMsftMask, 32);
+    dictSetU64(dict, "MsftRev", gMsftRev, 32);
+    dictSetU64(dict, "AmdMask", gAmdMask, 32);
+    dictSetU64(dict, "CStateBase", gCStateBase, 16);
+    dictSetBool(dict, "MwaitIbe", gMwaitIbe);
+    dictSetBool(dict, "X2Apic", gX2apic);
+    dictSetBool(dict, "RtcWake", gCfg.rtcWake);
+    dictSetBool(dict, "StrictWake", gCfg.strictWake);
+    dictSetU64(dict, "SleepCount", gSleepCount, 32);
+}
+
+static void publishBootTelemetry() {
+    IOPMrootDomain *rootDomain = IOService::getPMRootDomain();
+    if (rootDomain == nullptr) {
+        return;
+    }
+    OSDictionary *dict = OSDictionary::withCapacity(24);
+    if (dict == nullptr) {
+        return;
+    }
+    populateHwTelemetryDict(dict);
+    if (gPmcVa != nullptr) {
+        dictSetU64(dict, "BootIdlemask", pmcRead32(gIdlemaskReg), 32);
+    }
+    rootDomain->setProperty("AMDS0ixTelemetry", dict);
+    dict->release();
+}
+
 static void publishSleepTelemetry() {
     if (!gLastSummary.valid) {
         return;
     }
+
+    gSleepCount++;
 
     char blockerBuf[512];
     blockerBuf[0] = '\0';
@@ -621,14 +671,15 @@ static void publishSleepTelemetry() {
         return;
     }
 
-    OSDictionary *dict = OSDictionary::withCapacity(16);
+    OSDictionary *dict = OSDictionary::withCapacity(32);
     if (dict == nullptr) {
         return;
     }
 
+    populateHwTelemetryDict(dict);
+
     if (gHasLastMetrics) {
-        OSBoolean *okBool = (gLastMetrics.s0i3LastEntryStatus != 0U) ? kOSBooleanTrue : kOSBooleanFalse;
-        dict->setObject("S0i3LastStatus", okBool);
+        dictSetBool(dict, "S0i3LastStatus", (gLastMetrics.s0i3LastEntryStatus != 0U));
         dictSetU64(dict, "S0i3TableVersion", gLastMetrics.tableVersion, 32);
         dictSetU64(dict, "S0i3HintCount", gLastMetrics.hintCount, 32);
         dictSetU64(dict, "S0i3LastTimeUs", gLastMetrics.timeInS0i3LastUs, 64);
@@ -639,14 +690,12 @@ static void publishSleepTelemetry() {
 
     dictSetU64(dict, "IdlemaskBefore", gLastSummary.idlemaskBefore, 32);
     dictSetU64(dict, "IdlemaskAfter", gLastSummary.idlemaskAfter, 32);
-    dictSetU64(dict, "ActiveConstraints", gActiveConstraints, 32);
     dictSetU64(dict, "LastWakePm1", gLastSummary.wake.pm1Wake, 16);
     dictSetU64(dict, "LastWakeGpe", gLastSummary.wake.gpeWake, 32);
     dictSetU64(dict, "LastWakeIrr", gLastSummary.wake.irrWake, 32);
     dictSetU64(dict, "LastSleepIters", gLastSummary.iters, 32);
     dictSetU64(dict, "LastPmTmrTicks", gLastSummary.pmTmrTicks, 32);
-    dictSetU64(dict, "SmuVersion", gSmuVersion, 32);
-    dict->setObject("LastSpinAbort", gLastSummary.spinAbort ? kOSBooleanTrue : kOSBooleanFalse);
+    dictSetBool(dict, "LastSpinAbort", gLastSummary.spinAbort);
 
     if (OSString *blkStr = OSString::withCString(blockerBuf)) {
         dict->setObject("LastBlockers", blkStr);
@@ -732,8 +781,12 @@ static void clearAllGpe0Status(uint16_t gpe0Base, uint8_t gpe0Len) {
 // -----------------------------------------------------------------------------
 
 static void hookPmCPUHalt(uint32_t reason) {
-    // Only intercept PM_HALT_SLEEP (3) during active S0ix sleep; preserve all other halts
-    if (reason != 3 || !__atomic_load_n(&gInS0ix, __ATOMIC_ACQUIRE)) {
+    // Only intercept the single BSP PM_HALT_SLEEP (3) transition per S0ix cycle.
+    bool expected = true;
+    if (reason != 3 ||
+        !__atomic_load_n(&gInS0ix, __ATOMIC_ACQUIRE) ||
+        !__atomic_compare_exchange_n(&gHaltArmed, &expected, false, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         FunctionCast(hookPmCPUHalt, orgPmCPUHalt)(reason);
         return;
     }
@@ -828,10 +881,6 @@ static void hookPmCPUHalt(uint32_t reason) {
         iters++;
 
         if (!esc.recordIteration(dtTicks)) {
-            if (gCfg.debug) {
-                kprintf("AMDS0ix: aborting stuck rapid-spin (spins=%u mode=%u irr0=0x%08x irr1=0x%08x)\n",
-                        esc.fastSpins, static_cast<unsigned>(esc.mode), irrSnap[0], irrSnap[1]);
-            }
             break;
         }
 
@@ -872,15 +921,6 @@ static void hookPmCPUHalt(uint32_t reason) {
     gLastSummary.wake           = wake;
     gLastSummary.spinAbort      = esc.abortedSpin;
     gLastSummary.valid          = true;
-
-    if (gCfg.debug) {
-        kprintf("AMDS0ix: wake iters=%u tmr=%u pm1=0x%04x gpe=0x%08x irr=0x%08x pmc=(%u,%u,%u) idle=(0x%x->0x%x) s0i3=(%u,%lluus) spinAbort=%d\n",
-                iters, totalPmTmrTicks, wake.pm1Wake, wake.gpeWake, wake.irrWake,
-                enterResp, exitResp, dumpResp, idlemaskBefore, idlemaskAfter,
-                gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
-                gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
-                esc.abortedSpin ? 1 : 0);
-    }
 }
 
 static uint32_t hookGetSystemStateForSleepType(void *self, uint32_t sleepType) {
@@ -902,11 +942,13 @@ static void hookSleepPlatform(void *self) {
     gHasLastMetrics    = false;
 
     lps0Enter();
+    __atomic_store_n(&gHaltArmed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gInS0ix, true, __ATOMIC_RELEASE);
 
     FunctionCast(hookSleepPlatform, orgSleepPlatform)(self);
 
     __atomic_store_n(&gInS0ix, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHaltArmed, false, __ATOMIC_RELEASE);
     lps0Exit();
 
     publishSleepTelemetry();

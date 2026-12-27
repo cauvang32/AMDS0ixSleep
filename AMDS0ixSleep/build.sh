@@ -84,11 +84,24 @@ COMMON_FLAGS=(
     "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}"
     "${LILU_INC_FLAGS[@]}"
     -D__KERNEL__ -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE
-    -DPRODUCT_NAME=AMDS0ixSleep -DMODULE_VERSION=1.1.0
+    -DPRODUCT_NAME=AMDS0ixSleep -DMODULE_VERSION=1.2.0
 )
 
 echo "Building AMDS0ixSleep.kext (x86_64) using MacKernelSDK: ${MACKERNEL_DIR}"
 echo "Using plugin entry: ${PLUGIN_START_CPP}"
+
+xcrun clang \
+    -arch x86_64 \
+    -target x86_64-apple-macos11.0 \
+    -mkernel \
+    -O2 \
+    -fapple-kext \
+    -isysroot "${SDK_ROOT}" \
+    -I"${MACKERNEL_DIR}/Headers" \
+    "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}" \
+    -D__KERNEL__ -DKERNEL \
+    -c "${SCRIPT_DIR}/kmod_info.c" \
+    -o "${OBJ_DIR}/kmod_info.o"
 
 xcrun clang++ "${COMMON_FLAGS[@]}" \
     -c "${PLUGIN_START_CPP}" \
@@ -106,9 +119,10 @@ xcrun clang++ \
     -isysroot "${SDK_ROOT}" \
     -Xlinker -kext \
     -undefined dynamic_lookup \
-    "${LINK_FLAGS[@]}" \
+    "${OBJ_DIR}/kmod_info.o" \
     "${OBJ_DIR}/plugin_start.o" \
     "${OBJ_DIR}/AMDS0ixSleep.o" \
+    "${LINK_FLAGS[@]}" \
     -o "${OUT_KEXT}/Contents/MacOS/AMDS0ixSleep"
 
 chmod +x "${OUT_KEXT}/Contents/MacOS/AMDS0ixSleep"

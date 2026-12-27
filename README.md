@@ -6,15 +6,15 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.1.0`)
+## Components & Features (`v1.2.0`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0`)**
    - Exposes `\_SB.LPS0 -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`) and lets XNU sleep without BIOS `_S3_`.
 2. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
-3. **`XhciNudge/` (`XhciNudge.kext` v1.1.0)**
-   - Reconstructed from `local.XhciNudge` with a synchronous `registerPrioritySleepWakeInterest()` handler so the 1 ms LAPIC IPI timer cleanly pauses during sleep (`thread_call_cancel_wait`) and resumes 50 ms after wake.
-4. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.1.0 — Lilu Plugin)**
+3. **`XhciNudge/` (`XhciNudge.kext` v1.2.0)**
+   - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, and a synchronous `registerPrioritySleepWakeInterest()` handler so the 1 ms LAPIC IPI timer cleanly pauses during sleep (`thread_call_cancel_wait`) and resumes 50 ms after wake.
+4. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.2.0 — Lilu Plugin)**
    - **Sleep State Routing:** Remaps sleep types `1, 2, 3, 7` from `S3` to `S0` (`_acpi_idle_kernel`, 64-bit long mode without real-mode BIOS S3 FACS wake vector) while keeping S4/S5 shutdown untouched.
    - **EC Modern Standby Control:** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit callbacks around `sleepPlatform` so the ASUS EC enters standby and wakes LEDs/fans cleanly.
    - **SMU Hardware S0i3 Telemetry (ported from Linux `amd_pmc`):**
@@ -51,26 +51,32 @@ cd ../AMDS0ixSleep && chmod +x build.sh && ./build.sh
   sudo ./scripts/rollback-ocesp.sh
   ```
 
-### Install onto `OCESP` from Ubuntu
+### Staged Install onto `OCESP` from Ubuntu
 ```bash
-sudo ./scripts/install-to-ocesp.sh --dist ./dist
+# Step 1 (safest): install ONLY AMDS0ixSleep.kext first to verify kext load + PMC/PEP probe
+sudo ./scripts/install-to-ocesp.sh --stage kext --dist ./dist
+
+# Step 2 (once Step 1 boots cleanly with USB working): add SSDT-S0ix + sleep-aware XhciNudge + Linux-safe ALIB
+sudo ./scripts/install-to-ocesp.sh --stage full --dist ./dist
 ```
 
 ---
 
 ## Backpack-Safety Verification Checklist (Run Before Putting in a Bag!)
 
-**NEVER place the sleeping laptop inside a closed bag until ALL 5 checks pass on your desk:**
+**NEVER place the sleeping laptop inside a closed bag until ALL checks pass on your desk:**
+
+> **Note:** Never run bare `ioreg -l` on this laptop (can freeze); always target `-rd1 -c IOPMrootDomain`. In `zsh`, always invoke `/usr/bin/log show` (`log` is a `zsh` builtin).
 
 1. **Disable macOS DarkWake / Power Nap / Proximity Wake:**
    ```bash
-   sudo pmset -a hibernatemode 0 standby 0 autopoweroff 0 powernap 0 proximitywake 0 tcpkeepalive 0 womp 0 ttyskeepawake 0
+   sudo pmset -a disablesleep 0 hibernatemode 0 standby 0 autopoweroff 0 powernap 0 proximitywake 0 tcpkeepalive 0 womp 0 ttyskeepawake 0
    ```
 2. **Test sleep on your desk (`pmset sleepnow`) for 10+ minutes** with the lid closed, then open lid / press Power to wake.
 3. **Inspect Hardware S0i3 Residency & Blockers immediately after waking:**
    ```bash
-   ioreg -l -w0 -n RootDomain | grep -A 30 AMDS0ixTelemetry
-   log show --predicate 'eventMessage CONTAINS "amds0ix" OR eventMessage CONTAINS "AMDS0ix" OR eventMessage CONTAINS "XhciNudge"' --last 15m
+   ioreg -rd1 -c IOPMrootDomain | grep -A 30 AMDS0ixTelemetry
+   /usr/bin/log show --predicate 'eventMessage CONTAINS "amds0ix" OR eventMessage CONTAINS "AMDS0ix" OR eventMessage CONTAINS "XhciNudge"' --last 15m
    ```
    Confirm:
    - **`S0i3LastStatus = Yes`** (NOT `No` — if `No`, look at `LastBlockers` to see which IP block, e.g. `USB3_0` or `DISPLAY`, prevented S0i3!)

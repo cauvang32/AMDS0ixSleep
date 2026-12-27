@@ -216,11 +216,11 @@ jobs:
           Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
 
           ### Included in this release zip
-          - \`AMDS0ixSleep.kext\` (\`v1.1.0\`) — Lilu plugin routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\`, Phoenix PMC \`SMU_MSG_OS_HINT\`, hardware S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), and bag-safe RTC/IRQ wake filters
-          - \`XhciNudge.kext\` (\`v1.1.0\`) — Synchronous \`registerPrioritySleepWakeInterest\` sleep/wake pause patch
+          - \`AMDS0ixSleep.kext\` (\`v1.2.0\`) — Lilu plugin routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\`, Phoenix PMC \`SMU_MSG_OS_HINT\`, hardware S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), boot-time \`AMDS0ixTelemetry\`, and bag-safe RTC/IRQ wake filters
+          - \`XhciNudge.kext\` (\`v1.2.0\`) — Synchronous \`registerPrioritySleepWakeInterest\` sleep/wake pause patch with fixed \`CAPLENGTH\`/\`USBSTS\` and proper \`kmod_info_t\` entry points
           - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` (\`_OSI("Darwin")\`)
           - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
-          - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Automatic \`OC-PRISTINE-BACKUP\` + 1-command Ubuntu recovery
+          - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Staged installer (\`--stage kext|ssdt|full\`), automatic \`OC-PRISTINE-BACKUP\`, auto-repair for invalid \`Misc -> Debug\`, and 1-command Ubuntu recovery
           - \`LICENSE\` (MIT), \`README.md\`, and \`SHA256SUMS.txt\`
 
           ### CI Verification Passed

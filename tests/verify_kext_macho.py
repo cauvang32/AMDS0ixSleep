@@ -49,30 +49,82 @@ def parse_macho_syms(data: bytes, fileoff: int = 0):
 
     o = fileoff + 32
     symtab = None
+    segments = []
+    sections = {}
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, o)
-        if cmd == 0x2:
+        if cmd == 0x19:  # LC_SEGMENT_64
+            segname = data[o + 8 : o + 24].split(b"\x00")[0].decode("latin1")
+            vmaddr, vmsize, foff, fsz = struct.unpack_from("<QQQQ", data, o + 24)
+            nsects = struct.unpack_from("<I", data, o + 64)[0]
+            segments.append((segname, vmaddr, vmsize, foff, fsz))
+            so = o + 72
+            for _ in range(nsects):
+                sectname = data[so : so + 16].split(b"\x00")[0].decode("latin1")
+                s_seg = data[so + 16 : so + 32].split(b"\x00")[0].decode("latin1")
+                s_addr, s_size = struct.unpack_from("<QQ", data, so + 32)
+                s_off = struct.unpack_from("<I", data, so + 48)[0]
+                sections[(s_seg, sectname)] = (s_addr, s_size, s_off)
+                so += 80
+        elif cmd == 0x2:  # LC_SYMTAB
             symtab = struct.unpack_from("<IIII", data, o + 8)
-            break
         o += cmdsize
     assert symtab is not None, "Missing LC_SYMTAB"
 
-    defined, undefined = set(), set()
+    defined, undefined, all_defined = set(), set(), {}
     symoff, nsyms, stroff, strsize = symtab
     symoff += base
     stroff += base
     for i in range(nsyms):
-        n_strx, n_type, _n_sect, _n_desc, _n_value = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+        n_strx, n_type, n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
         if n_strx >= strsize:
             continue
         end = data.index(b"\x00", stroff + n_strx)
         name = data[stroff + n_strx : end].decode("utf-8", errors="replace")
         if (n_type & 0x0E) == 0:
             undefined.add(name)
-        elif n_type & 0x01:
-            defined.add(name)
+        else:
+            all_defined[name] = n_value
+            if n_type & 0x01:
+                defined.add(name)
 
-    return filetype, defined, undefined
+    def va_to_fileoff(va: int):
+        for _segname, vmaddr, _vmsize, foff, fsz in segments:
+            if vmaddr <= va < vmaddr + fsz:
+                return base + foff + (va - vmaddr)
+        return None
+
+    return filetype, defined, undefined, all_defined, sections, va_to_fileoff
+
+
+def verify_kmod_layout(kind: str, plist: dict, data: bytes, defined: set, all_defined: dict, sections: dict, va_to_fileoff):
+    assert "_kmod_info" in defined, f"{kind}: missing exported _kmod_info symbol (kernel will refuse to load kext!)"
+    assert ("__DATA", "__mod_init_func") in sections, f"{kind}: missing __DATA,__mod_init_func section"
+    _addr, mod_init_sz, _off = sections[("__DATA", "__mod_init_func")]
+    assert mod_init_sz >= 8, f"{kind}: empty __DATA,__mod_init_func ({mod_init_sz} bytes)"
+    assert "__start" in all_defined and "__stop" in all_defined, f"{kind}: missing __start/__stop libkmod symbols"
+
+    kmod_va = all_defined["_kmod_info"]
+    kmod_fo = va_to_fileoff(kmod_va)
+    assert kmod_fo is not None and kmod_fo + 196 <= len(data), f"{kind}: invalid _kmod_info VA {kmod_va:#x}"
+
+    # XNU <mach/kmod.h> 64-bit #pragma pack(4) kmod_info_t layout
+    info_ver = struct.unpack_from("<I", data, kmod_fo + 8)[0]
+    kmod_name = data[kmod_fo + 16 : kmod_fo + 80].split(b"\x00")[0].decode("utf-8", errors="replace")
+    kmod_ver = data[kmod_fo + 80 : kmod_fo + 144].split(b"\x00")[0].decode("utf-8", errors="replace")
+    start_fn = struct.unpack_from("<Q", data, kmod_fo + 180)[0]
+    stop_fn = struct.unpack_from("<Q", data, kmod_fo + 188)[0]
+
+    assert info_ver == 1, f"{kind}: kmod_info.info_version={info_ver}, expected 1"
+    assert kmod_name == plist["CFBundleIdentifier"], (
+        f"{kind}: kmod_info.name={kmod_name!r} != Info.plist {plist['CFBundleIdentifier']!r}"
+    )
+    assert kmod_ver == plist["CFBundleVersion"], (
+        f"{kind}: kmod_info.version={kmod_ver!r} != Info.plist {plist['CFBundleVersion']!r}"
+    )
+    assert start_fn != 0 and stop_fn != 0, (
+        f"{kind}: kmod_info start/stop pointers cannot be 0 (start={start_fn:#x}, stop={stop_fn:#x})"
+    )
 
 
 def check_kext(kext_path: str, kind: str, lilu_exports: set):
@@ -85,8 +137,10 @@ def check_kext(kext_path: str, kind: str, lilu_exports: set):
     assert os.path.isfile(bin_path), f"Missing binary: {bin_path}"
 
     data = open(bin_path, "rb").read()
-    filetype, defined, undefined = parse_macho_syms(data)
+    filetype, defined, undefined, all_defined, sections, va_to_fileoff = parse_macho_syms(data)
     assert filetype == MH_KEXT_BUNDLE, f"{kind}: expected MH_KEXT_BUNDLE (0xb), got {filetype:#x}"
+
+    verify_kmod_layout(kind, plist, data, defined, all_defined, sections, va_to_fileoff)
 
     bad = [
         s for s in undefined
@@ -148,7 +202,7 @@ def main():
 
     lilu_exports = set()
     if args.lilu_bin:
-        _, lilu_exports, _ = parse_macho_syms(open(args.lilu_bin, "rb").read())
+        _, lilu_exports, _, _, _, _ = parse_macho_syms(open(args.lilu_bin, "rb").read())
         assert len(lilu_exports) > 50, f"Unexpectedly few Lilu exports: {len(lilu_exports)}"
 
     check_kext(args.xhcinudge, "xhcinudge", lilu_exports)
