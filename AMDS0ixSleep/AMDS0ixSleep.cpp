@@ -947,7 +947,7 @@ static void dictSetBool(OSDictionary *dict, const char *key, bool val) {
 }
 
 static void populateHwTelemetryDict(OSDictionary *dict) {
-    if (OSString *verStr = OSString::withCString("1.5.0")) {
+    if (OSString *verStr = OSString::withCString("1.5.1")) {
         dict->setObject("Version", verStr);
         verStr->release();
     }

@@ -245,10 +245,11 @@ jobs:
           Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
 
           ### Included in this release zip
-          - \`AMDS0ixSleep.kext\` (\`v1.5.0\`) — Lilu plugin + \`AMDS0ixPlatformAction\`:
-            - Linux-exact Phoenix \`soc15_ip_blk\` IP-block constraint table + FCH SSC 48 MHz hardware S0i3 residency counter (\`0xFED81130\`) + SMU \`IODelay(2000)\` readback delay
-            - Driverless PCIe endpoint \`D3hot\` transitions during sleep (puts Phoenix IPU \`1022:1502\`, USB4 NHI \`1022:1668\`, ACP \`1022:15e2\`, etc. to D3hot cleanly; opt-out \`amds0ix_d3unbound=0\`)
-            - Dual-UUID (\`AMD\` + \`MSFT\`) LPS0 \`_DSM\` with \`TurnOnDisplay\` (\`fn 9\`), \`wbinvd\` before BSP C3 entry, dynamic \`cpu_halt_state\` AP C3 parking, live BSP LAPIC ID IOAPIC \`SCI\` + \`IRQ 7\` wake routing, \`amds0ix_trace\` CMOS trace, and bag-safe wake filters
+          - \`AMDS0ixSleep.kext\` (\`v1.5.1\`) — Lilu plugin + \`AMDS0ixPlatformAction\`:
+            - Upstream Linux \`AMD_EXIT\` -> \`MSFT\` LPS0 resume order (\`TurnOnDisplay\` \`fn 9\` included), \`wbinvd\` before BSP C3, and fail-closed readiness guard (\`areS0ixPrerequisitesReady\`) before S3->S0 remap or custom halt
+            - Supported AMD PMC root validation (\`1022:14e8\` Phoenix, \`1022:14b5\` Rembrandt, \`1022:1507\` Strix M20H \`0x938\`), Linux \`soc15_ip_blk\` constraints, FCH SSC 48 MHz residency counter (\`0xFED81130\`), and SMU \`IODelay(2000)\` readback
+            - FA507XV driverless PCIe \`D3hot\` allowlist (IPU \`1022:1502\`, USB4 NHI \`1022:1668\`, ACP \`1022:15e2\`, CCP \`1022:15c7\`, HDMI audio \`1002:1640\`) with per-device 10 ms \`D3hot -> D0 -> D1/D2\` & PME wake restore (\`amds0ix_d3unbound=0\` opt-out)
+            - Dynamic \`cpu_halt_state\` AP C3 parking, live BSP LAPIC ID IOAPIC \`SCI\` + \`IRQ 7\` wake routing, \`amds0ix_trace\` CMOS trace, and bag-safe wake filters
           - \`XhciNudge.kext\` (\`v1.3.1\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
           - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` + \`\\_GPE.LXEN\` (\`_OSI("Darwin")\`)
           - \`ACPI/SSDT-FA507XV-Wake.aml\` — Darwin-only \`PRW0\` (\`GPE 0x04\`) on \`\\_SB.LID0\` and \`\\_SB.PWRB\`
