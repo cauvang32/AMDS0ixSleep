@@ -260,6 +260,7 @@ struct Config {
     bool     noMetrics  = false; // amds0ix_nometrics=1 disables DRAM metrics readback
     bool     ecWake     = true;  // GPE 0x4 (EC0/Lid) wake
     bool     gpioWake   = true;  // amds0ix_gpio_wake=0 disables IRQ 7 (pinctrl_amd) IOAPIC unmask
+    bool     apC3       = true;  // amds0ix_apc3=0 disables AP C3/CC6 parking during sleep
     bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
     bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE only)
     IdleMode mode       = IdleMode::C3;
@@ -492,6 +493,69 @@ inline IoapicRteUpdate computeWakeIoapicRte(uint32_t origLo, uint32_t origHi, ui
         newHi = (origHi & 0x00FFFFFFU) | (static_cast<uint32_t>(bspApicId) << 24);
     }
     return { true, newLo, newHi };
+}
+
+/// Extract per-CPU `cpu_halt_state` struct offset from XNU `_pmCPUHalt` machine code.
+/// Looks for `c7 83 <disp32> <imm32>` (`mov dword ptr [rbx + disp32], imm32`) where
+/// a 4-byte-aligned disp32 in [0x100, 0x4000] appears with BOTH imm32=3 (HALTED)
+/// and imm32=1 (NORMAL). Returns disp32 (e.g. 0x15e8 on Tahoe), or 0 if not found.
+inline uint32_t extractCpuHaltStateOffset(const uint8_t *code, size_t len) {
+    if (code == nullptr || len < 20U) {
+        return 0U;
+    }
+    struct Cand {
+        uint32_t off = 0U;
+        bool     sawOne = false;
+        bool     sawThree = false;
+    };
+    Cand cands[8] {};
+    size_t nCands = 0U;
+
+    for (size_t i = 0; i + 10U <= len; ++i) {
+        if (code[i] != 0xC7U || code[i + 1] != 0x83U) {
+            continue;
+        }
+        const uint32_t disp =
+            static_cast<uint32_t>(code[i + 2]) |
+            (static_cast<uint32_t>(code[i + 3]) << 8) |
+            (static_cast<uint32_t>(code[i + 4]) << 16) |
+            (static_cast<uint32_t>(code[i + 5]) << 24);
+        const uint32_t imm =
+            static_cast<uint32_t>(code[i + 6]) |
+            (static_cast<uint32_t>(code[i + 7]) << 8) |
+            (static_cast<uint32_t>(code[i + 8]) << 16) |
+            (static_cast<uint32_t>(code[i + 9]) << 24);
+
+        if (disp < 0x100U || disp > 0x4000U || (disp & 0x3U) != 0U) {
+            continue;
+        }
+        if (imm != 1U && imm != 3U) {
+            continue;
+        }
+        size_t idx = nCands;
+        for (size_t k = 0; k < nCands; ++k) {
+            if (cands[k].off == disp) {
+                idx = k;
+                break;
+            }
+        }
+        if (idx == nCands) {
+            if (nCands >= 8U) {
+                continue;
+            }
+            cands[nCands].off = disp;
+            idx = nCands++;
+        }
+        if (imm == 1U) {
+            cands[idx].sawOne = true;
+        } else {
+            cands[idx].sawThree = true;
+        }
+        if (cands[idx].sawOne && cands[idx].sawThree) {
+            return disp;
+        }
+    }
+    return 0U;
 }
 
 /// Only accept extended CMOS indices (0x80..0xFF) via ports 0x72/0x73; never

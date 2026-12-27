@@ -117,6 +117,9 @@ static bool             gCpuInitDone  = false;
 static uint32_t         gInitAttempts = 0;
 static bool             gPmHaltRouted = false;
 static bool             gAcpiRouted   = false;
+static uint32_t         gCpuHaltStateOff = 0;
+static volatile bool    gApC3ParkingArmed = false;
+static volatile uint32_t gApC3ParkedCount = 0;
 static volatile bool    gInS0ix                  = false;
 static volatile bool    gHaltArmed               = false;
 static volatile bool    gPlatformActionsRegistered = false;
@@ -173,6 +176,8 @@ struct LastSleepSummary {
     uint32_t   gpioRteDuring         = 0;
     uint32_t   lps0EnterOkMask       = 0;
     uint32_t   lps0ExitOkMask        = 0;
+    uint32_t   apC3Parked            = 0;
+    uint8_t    bspApicId             = 0;
     WakeStatus wake                  = {};
     bool       spinAbort             = false;
     bool       lps0ViaPlatformAction = false;
@@ -613,9 +618,7 @@ static bool initHardwareStep() {
 
         const uint64_t apicBase = rdmsr64(kMsrApicBase);
         gX2apic = ((apicBase & kApicBaseX2Apic) != 0);
-        if (gX2apic) {
-            gBspApicId = static_cast<uint8_t>(rdmsr64(0x802U) & 0xFFU);
-        } else {
+        if (!gX2apic) {
             IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
                 static_cast<IOPhysicalAddress>(kLapicPhysBase),
                 kLapicMapSize,
@@ -625,8 +628,6 @@ static bool initHardwareStep() {
                 desc->release();
                 if (gLapicMap != nullptr) {
                     gLapicVa = reinterpret_cast<volatile uint8_t *>(gLapicMap->getVirtualAddress());
-                    const uint32_t idReg = *reinterpret_cast<volatile uint32_t *>(gLapicVa + 0x20U);
-                    gBspApicId = static_cast<uint8_t>((idReg >> 24) & 0xFFU);
                 }
             }
         }
@@ -682,9 +683,10 @@ static bool initHardwareStep() {
                           telOk;
 
     if (complete || gInitAttempts == 0U) {
-        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d bspApic=%u ioapic=%d pmc=%d metrics=%d pep=%s actions=%d rtcWake=%d strictWake=%d gpioWake=%d",
+        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d apC3=%d haltOff=0x%x ioapic=%d pmc=%d metrics=%d pep=%s actions=%d rtcWake=%d strictWake=%d gpioWake=%d",
                gInitAttempts + 1U, complete ? 1 : 0, gCStateBase, static_cast<unsigned>(gCfg.mode),
-               gMwaitIbe ? 1 : 0, gX2apic ? 1 : 0, gBspApicId, (gIoapicVa != nullptr) ? 1 : 0,
+               gMwaitIbe ? 1 : 0, gX2apic ? 1 : 0, gCfg.apC3 ? 1 : 0, gCpuHaltStateOff,
+               (gIoapicVa != nullptr) ? 1 : 0,
                (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
                gPepDev != nullptr ? gPepDev->getName() : "none",
                gPlatformActionsRegistered ? 1 : 0,
@@ -804,7 +806,7 @@ static void dictSetBool(OSDictionary *dict, const char *key, bool val) {
 }
 
 static void populateHwTelemetryDict(OSDictionary *dict) {
-    if (OSString *verStr = OSString::withCString("1.4.1")) {
+    if (OSString *verStr = OSString::withCString("1.4.2")) {
         dict->setObject("Version", verStr);
         verStr->release();
     }
@@ -816,6 +818,8 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetBool(dict, "IoapicMapped", (gIoapicVa != nullptr));
     dictSetU64(dict, "IoapicMaxRedir", gIoapicMaxRedir, 32);
     dictSetU64(dict, "BspApicId", gBspApicId, 8);
+    dictSetBool(dict, "ApC3Enabled", gCfg.apC3);
+    dictSetU64(dict, "CpuHaltStateOff", gCpuHaltStateOff, 32);
     dictSetBool(dict, "PmcMapped", (gPmcVa != nullptr));
     dictSetBool(dict, "MetricsMapped", (gSmuMetricsVa != nullptr));
     dictSetU64(dict, "SmuVersion", gSmuVersion, 32);
@@ -885,7 +889,7 @@ static void publishSleepTelemetry() {
     }
 
     SYSLOG("amds0ix",
-           "wake summary: s0i3_ok=%u s0i3_us=%llu enter_us=%llu resume_us=%llu hint_cnt=%u idlemask=(0x%08x->0x%08x) wake=(pm1=0x%04x,gpe=0x%08x,irr=0x%08x) dsm=(pa=%d,en=0x%x,ex=0x%x) ioapic=(sci:0x%08x->0x%08x,gpio:0x%08x->0x%08x) iters=%u spinAbort=%d blockers(%u)=[%s]",
+           "wake summary: s0i3_ok=%u s0i3_us=%llu enter_us=%llu resume_us=%llu hint_cnt=%u idlemask=(0x%08x->0x%08x) wake=(pm1=0x%04x,gpe=0x%08x,irr=0x%08x) dsm=(pa=%d,en=0x%x,ex=0x%x) ioapic=(sci:0x%08x->0x%08x,gpio:0x%08x->0x%08x) apC3=%u bspApic=%u iters=%u spinAbort=%d blockers(%u)=[%s]",
            gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
            gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
            gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeEnteringS0i3LastUs) : 0ULL,
@@ -903,6 +907,8 @@ static void publishSleepTelemetry() {
            gLastSummary.sciRteDuring,
            gLastSummary.gpioRteBefore,
            gLastSummary.gpioRteDuring,
+           gLastSummary.apC3Parked,
+           static_cast<unsigned>(gLastSummary.bspApicId),
            gLastSummary.iters,
            gLastSummary.spinAbort ? 1 : 0,
            blockerCount,
@@ -938,6 +944,7 @@ static void publishSleepTelemetry() {
     }
 
     dictSetBool(dict, "Lps0ViaPlatformAction", gLastSummary.lps0ViaPlatformAction);
+    dictSetU64(dict, "ApC3Parked", gLastSummary.apC3Parked, 32);
     dictSetU64(dict, "Lps0EnterOkMask", gLastSummary.lps0EnterOkMask, 32);
     dictSetU64(dict, "Lps0ExitOkMask", gLastSummary.lps0ExitOkMask, 32);
     dictSetU64(dict, "SciRteBefore", gLastSummary.sciRteBefore, 32);
@@ -1072,11 +1079,55 @@ static void clearAllGpe0Status(uint16_t gpe0Base, uint8_t gpe0Len) {
     }
 }
 
+static uint8_t readCurrentApicId() {
+    if (gX2apic) {
+        return static_cast<uint8_t>(rdmsr64(0x802U) & 0xFFU);
+    }
+    if (gLapicVa != nullptr) {
+        return static_cast<uint8_t>((*reinterpret_cast<volatile uint32_t *>(gLapicVa + 0x20U) >> 24) & 0xFFU);
+    }
+    return 0U;
+}
+
 // -----------------------------------------------------------------------------
 // Hook Implementations
 // -----------------------------------------------------------------------------
 
 static void hookPmCPUHalt(uint32_t reason) {
+    // On AMD (_pmInitDone == 0), offline APs call _pmCPUHalt(0) and stock XNU
+    // executes `wbinvd; hlt` (C1 only), blocking VDD_CCX/SMU S0i3 entry. Signal
+    // cpu_halt_state=1 (CPU_HALT_NORMAL) to satisfy _cpu_exit_wait and park the AP
+    // in real AMD C3/CC6 until INIT-SIPI-SIPI on wake.
+    if (reason == 0U &&
+        gCfg.apC3 &&
+        gCpuHaltStateOff != 0U &&
+        __atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 2 &&
+        __atomic_load_n(&gApC3ParkingArmed, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("cli");
+        const uint16_t pmTmr = (gFadt != nullptr && gFadt->pmTimerBlock != 0 && gFadt->pmTimerBlock < 0x10000U)
+            ? static_cast<uint16_t>(gFadt->pmTimerBlock)
+            : kDefaultPmTmrPort;
+        const uint16_t apPort = (gCfg.mode == IdleMode::C2)
+            ? static_cast<uint16_t>(gCStateBase + 1U)
+            : static_cast<uint16_t>(gCStateBase + 2U);
+        const bool useMwait = (gCfg.mode == IdleMode::Mwait && gMwaitIbe);
+        __atomic_fetch_add(&gApC3ParkedCount, 1U, __ATOMIC_RELAXED);
+        uint8_t *cdp = nullptr;
+        __asm__ volatile("movq %%gs:0, %0" : "=r"(cdp));
+        __asm__ volatile("wbinvd" ::: "memory");
+        __atomic_store_n(reinterpret_cast<volatile uint32_t *>(cdp + gCpuHaltStateOff), 1U, __ATOMIC_RELEASE);
+        __asm__ volatile("wbinvd" ::: "memory");
+        for (;;) {
+            if (useMwait) {
+                doMonitor(const_cast<const uint32_t *>(&gMwaitLine));
+                doMwait(0x00U, 0x00U);
+            } else {
+                (void)ioIn8(apPort);
+                (void)ioIn32(pmTmr);
+            }
+        }
+    }
+
     // Only intercept the single BSP PM_HALT_SLEEP (3) transition per S0ix cycle.
     bool expected = true;
     if (reason != 3 ||
@@ -1088,6 +1139,8 @@ static void hookPmCPUHalt(uint32_t reason) {
     }
 
     recordTrace(kTraceHaltEnter);
+    const uint8_t bspApicId = readCurrentApicId();
+    gBspApicId = bspApicId;
 
     uint16_t pm1Evt = 0;
     uint16_t pm1Len = 0;
@@ -1148,7 +1201,7 @@ static void hookPmCPUHalt(uint32_t reason) {
             }
             if (sciIrq <= maxRedir) {
                 ioapicReadRte(sciIrq, &sciOrigLo, &sciOrigHi);
-                const IoapicRteUpdate sciUpd = computeWakeIoapicRte(sciOrigLo, sciOrigHi, gBspApicId);
+                const IoapicRteUpdate sciUpd = computeWakeIoapicRte(sciOrigLo, sciOrigHi, bspApicId);
                 if (sciUpd.valid) {
                     sciDuringLo = sciUpd.newLo;
                     if (sciUpd.newLo != sciOrigLo || sciUpd.newHi != sciOrigHi) {
@@ -1161,7 +1214,7 @@ static void hookPmCPUHalt(uint32_t reason) {
             }
             if (gCfg.gpioWake && sciIrq != kAmdGpioIrq && kAmdGpioIrq <= maxRedir) {
                 ioapicReadRte(kAmdGpioIrq, &gpioOrigLo, &gpioOrigHi);
-                const IoapicRteUpdate gpioUpd = computeWakeIoapicRte(gpioOrigLo, gpioOrigHi, gBspApicId);
+                const IoapicRteUpdate gpioUpd = computeWakeIoapicRte(gpioOrigLo, gpioOrigHi, bspApicId);
                 if (gpioUpd.valid) {
                     gpioDuringLo = gpioUpd.newLo;
                     if (gpioUpd.newLo != gpioOrigLo || gpioUpd.newHi != gpioOrigHi) {
@@ -1278,6 +1331,8 @@ static void hookPmCPUHalt(uint32_t reason) {
     gLastSummary.gpioRteDuring         = gpioDuringLo;
     gLastSummary.lps0EnterOkMask       = gLps0EnterOkMask;
     gLastSummary.lps0ExitOkMask        = gLps0ExitOkMask;
+    gLastSummary.apC3Parked            = __atomic_load_n(&gApC3ParkedCount, __ATOMIC_ACQUIRE);
+    gLastSummary.bspApicId             = bspApicId;
     gLastSummary.lps0ViaPlatformAction = __atomic_load_n(&gLps0EnteredInSleepAction, __ATOMIC_ACQUIRE);
     gLastSummary.wake                  = wake;
     gLastSummary.spinAbort             = esc.abortedSpin;
@@ -1335,11 +1390,14 @@ static void onPlatformSleepAction() {
     __atomic_store_n(&gLps0EnteredInSleepAction, false, __ATOMIC_RELEASE);
 
     lps0Enter(true);
+    __atomic_store_n(&gApC3ParkedCount, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gApC3ParkingArmed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gLps0EnteredInSleepAction, true, __ATOMIC_RELEASE);
 }
 
 static void onPlatformWakeAction() {
     // All secondary CPUs have resumed and interrupts are enabled, before drivers wake.
+    __atomic_store_n(&gApC3ParkingArmed, false, __ATOMIC_RELEASE);
     recordTrace(kTraceWakeAction);
     if (__atomic_load_n(&gLps0EnteredInSleepAction, __ATOMIC_ACQUIRE)) {
         lps0Exit(true);
@@ -1359,6 +1417,8 @@ static void hookSleepPlatform(void *self) {
         gHasLastMetrics    = false;
         gLps0ExitOkMask    = 0U;
         lps0Enter(true);
+        __atomic_store_n(&gApC3ParkedCount, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gApC3ParkingArmed, true, __ATOMIC_RELEASE);
     }
 
     __atomic_store_n(&gHaltArmed, true, __ATOMIC_RELEASE);
@@ -1366,6 +1426,7 @@ static void hookSleepPlatform(void *self) {
 
     FunctionCast(hookSleepPlatform, orgSleepPlatform)(self);
 
+    __atomic_store_n(&gApC3ParkingArmed, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gInS0ix, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gHaltArmed, false, __ATOMIC_RELEASE);
     recordTrace(kTraceSleepPlatformExit);
@@ -1400,6 +1461,7 @@ static void parseBootArgs() {
     parseBoolArg("amds0ix_nometrics", &gCfg.noMetrics, true);
     parseBoolArg("amds0ix_ec_wake", &gCfg.ecWake, true);
     parseBoolArg("amds0ix_gpio_wake", &gCfg.gpioWake, true);
+    parseBoolArg("amds0ix_apc3", &gCfg.apC3, true);
     parseBoolArg("amds0ix_rtc_wake", &gCfg.rtcWake, true);
     parseBoolArg("amds0ix_strict_wake", &gCfg.strictWake, true);
 
@@ -1426,6 +1488,15 @@ static void parseBootArgs() {
 }
 
 static void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
+    const mach_vm_address_t haltAddr = patcher.solveSymbol(KernelPatcher::KernelID, "_pmCPUHalt");
+    if (haltAddr != 0) {
+        gCpuHaltStateOff = extractCpuHaltStateOffset(reinterpret_cast<const uint8_t *>(haltAddr), 0x90U);
+        SYSLOG("amds0ix", "resolved _pmCPUHalt cpu_halt_state offset=0x%x", gCpuHaltStateOff);
+    } else {
+        SYSLOG("amds0ix", "warning: _pmCPUHalt solveSymbol pre-scan failed (%d)", patcher.getError());
+        patcher.clearError();
+    }
+
     KernelPatcher::RouteRequest req("_pmCPUHalt", hookPmCPUHalt, orgPmCPUHalt);
     if (!patcher.routeMultiple(KernelPatcher::KernelID, &req, 1)) {
         SYSLOG("amds0ix", "failed to route _pmCPUHalt (%d)", patcher.getError());
