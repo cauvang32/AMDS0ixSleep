@@ -163,8 +163,10 @@ static volatile bool    gPlatformActionStarted = false;
 static volatile bool    gPmRegAttempted        = false;
 using PmKextRegisterFn = void (*)(uint32_t, pmDispatch_t *, pmCallBacks_t *);
 using PmUnRegisterFn   = void (*)(pmDispatch_t *);
+using ReportUserInputFn = void (*)(IOPMrootDomain *);
 static PmKextRegisterFn gFnPmKextRegister      = nullptr;
 static PmUnRegisterFn   gFnPmUnRegister        = nullptr;
+static ReportUserInputFn gFnReportUserInput    = nullptr;
 static pmDispatch_t   **gPtrPmDispatch         = nullptr;
 static uint8_t          gLapicPmVec            = kDefaultLapicPmVec;
 
@@ -2204,8 +2206,10 @@ static void onPlatformWakeAction() {
             if ((gpioW & (kGpioWakeSrcPin0 | kGpioWakeSrcPin54)) != 0U ||
                 (gLastSummary.wake.pm1Wake & kPm1PwrBtnSts) != 0U ||
                 gLastSummary.wake.tmrWake) {
-                if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-                    rd->reportUserInput();
+                if (gFnReportUserInput != nullptr) {
+                    if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+                        gFnReportUserInput(rd);
+                    }
                 }
             }
         }
@@ -2378,6 +2382,13 @@ static void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
         if (baseVec > 0 && baseVec <= 0xE0) {
             gLapicPmVec = static_cast<uint8_t>(baseVec + 0x0E);
         }
+    } else {
+        patcher.clearError();
+    }
+
+    const mach_vm_address_t ruiAddr = patcher.solveSymbol(KernelPatcher::KernelID, "__ZN14IOPMrootDomain15reportUserInputEv");
+    if (ruiAddr != 0) {
+        gFnReportUserInput = reinterpret_cast<ReportUserInputFn>(ruiAddr);
     } else {
         patcher.clearError();
     }
