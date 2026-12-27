@@ -42,6 +42,17 @@ constexpr uint32_t kFchS0i3ExitTimeLo    = 0x0138U;
 constexpr uint32_t kFchS0i3ExitTimeHi    = 0x013CU;
 constexpr uint64_t kFchS0i3ClkMhz        = 48ULL;
 
+// AMD FCH AMDI0030 GPIO MMIO Offsets inside 0xFED81000..0xFED81FFF
+constexpr uint32_t kAmdGpioBaseOff       = 0x0500U; // 0xFED81500: Pin 0 control (PWRB)
+constexpr uint32_t kAmdGpioWakeSts0Off   = 0x07F8U; // 0xFED817F8: WAKE_INT_STATUS_REG0
+constexpr uint32_t kAmdGpioIntEnBit      = (1U << 11);
+constexpr uint32_t kAmdGpioIntMaskBit    = (1U << 12); // 1 = unmasked
+constexpr uint32_t kAmdGpioWakeS0i3Bit   = (1U << 13);
+constexpr uint32_t kAmdGpioIntStsBit     = (1U << 28); // W1C
+constexpr uint32_t kAmdGpioWakeStsBit    = (1U << 29); // W1C
+constexpr uint32_t kAmdGpioStsMask       = kAmdGpioIntStsBit | kAmdGpioWakeStsBit;
+constexpr uint32_t kAmdGpioWakeArmBits   = kAmdGpioIntEnBit | kAmdGpioIntMaskBit | kAmdGpioWakeS0i3Bit;
+
 // PCI Power Management Control/Status (PMCSR) bits
 constexpr uint16_t kPciPmcsrStateMask    = 0x0003U;
 constexpr uint16_t kPciPmcsrD3Hot        = 0x0003U;
@@ -117,21 +128,25 @@ enum TraceStage : uint8_t {
     kTraceNone              = 0x00,
     kTraceBoot              = 0xA0,
     kTraceSleepAction       = 0xA1,
-    kTraceDsmDispOff        = 0xA2,
-    kTraceDsmEntered        = 0xA3,
-    kTraceSleepPlatform     = 0xA4,
-    kTraceHaltEnter         = 0xA5,
-    kTraceSmuHintOn         = 0xA6,
-    kTraceWakeLoopExit      = 0xA7,
-    kTraceSmuHintOff        = 0xA8,
-    kTraceSleepPlatformExit = 0xA9,
-    kTraceWakeAction        = 0xAA,
-    kTraceDsmExited         = 0xAB,
-    kTracePublished         = 0xAC,
+    kTraceD3Entered         = 0xA2,
+    kTraceDsmDispOff        = 0xA3,
+    kTraceDsmEntered        = 0xA4,
+    kTraceSleepPlatform     = 0xA5,
+    kTraceHaltEnter         = 0xA6,
+    kTraceSmuLogStart       = 0xA7,
+    kTraceSmuHintOn         = 0xA8,
+    kTraceIdleFirstWake     = 0xA9,
+    kTraceWakeLoopExit      = 0xAA,
+    kTraceSmuHintOff        = 0xAB,
+    kTraceSleepPlatformExit = 0xAC,
+    kTraceWakeAction        = 0xAD,
+    kTraceDsmExited         = 0xAE,
+    kTracePublished         = 0xAF,
 };
 
 // PM1 Event Status / Enable bits (ACPI Spec Table 4-16 / 4-17)
 constexpr uint16_t kPm1TmrSts            = (1U << 0);
+constexpr uint16_t kPm1TmrEn             = (1U << 0);
 constexpr uint16_t kPm1BmSts             = (1U << 4);
 constexpr uint16_t kPm1GblSts            = (1U << 5);
 constexpr uint16_t kPm1PwrBtnSts         = (1U << 8);
@@ -323,7 +338,8 @@ struct Config {
     bool     apC3       = true;  // amds0ix_apc3=0 disables AP C3/CC6 parking during sleep
     bool     d3Unbound  = true;  // amds0ix_d3unbound=0 disables D3hot for driverless PCI endpoints
     bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
-    bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE only)
+    bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE+GPIO only)
+    bool     tmrWake    = false; // amds0ix_tmr_wake=1: opt-in ~2.34s PM1 timer rollover SCI diagnostic wake
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
     uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
@@ -457,10 +473,42 @@ inline uint32_t computeIrrDelta(const uint32_t cur[7], const uint32_t snap[7]) {
     return 0U;
 }
 
+struct AmdGpioPin0Update {
+    bool     valid      = false;
+    uint32_t armVal     = 0;
+    uint32_t restoreVal = 0;
+};
+
+/// Compute AMDI0030 GPIO Pin 0 (PWRB) control register values to arm S0i3/IRQ wake
+/// while preserving trigger/polarity/pull bits, and to restore without W1C status bits.
+inline AmdGpioPin0Update computeAmdGpioPin0Wake(uint32_t origReg) {
+    if (origReg == 0x00000000U || origReg == 0xFFFFFFFFU) {
+        return { false, origReg, origReg };
+    }
+    const uint32_t armVal     = origReg | kAmdGpioWakeArmBits | kAmdGpioStsMask;
+    const uint32_t restoreVal = origReg & ~kAmdGpioStsMask;
+    return { true, armVal, restoreVal };
+}
+
+/// Detect whether AMDI0030 GPIO Pin 0 (PWRB) has pending INT_STS (28), WAKE_STS (29),
+/// or WAKE_INT_STATUS_REG0 bit 0 set. Ignores invalid 0xFFFFFFFF MMIO reads.
+inline uint32_t detectAmdGpioPin0Wake(uint32_t pin0Reg, uint32_t wakeSts0) {
+    uint32_t mask = 0U;
+    if (pin0Reg != 0xFFFFFFFFU) {
+        mask |= (pin0Reg & kAmdGpioStsMask);
+    }
+    if (wakeSts0 != 0xFFFFFFFFU) {
+        mask |= (wakeSts0 & 1U);
+    }
+    return mask;
+}
+
 struct WakeStatus {
     uint16_t pm1Wake   = 0;
     uint32_t gpeWake   = 0;
+    uint32_t gpioWake  = 0;
     uint32_t irrWake   = 0;
+    bool     tmrWake   = false;
     bool     shouldWake = false;
 };
 
@@ -468,20 +516,26 @@ struct WakeStatus {
 /// - allowRtcWake=false suppresses kPm1RtcSts so scheduled macOS DarkWake RTC alarms
 ///   cannot wake a closed laptop in a bag.
 /// - strictPhysicalWake=true suppresses external LAPIC IRR wakes so only physical PM1
-///   (power/sleep button) or GPE0 (EC/lid) events wake the system.
+///   (power/sleep button), GPE0 (EC/lid), or AMDI0030 GPIO Pin 0 events wake the system.
+/// - allowTmrWake=true enables diagnostic PM1 timer rollover wakes (kPm1TmrSts).
 inline WakeStatus evaluateWakeStatus(uint16_t pm1Sts,
                                      uint32_t gpePending,
                                      uint32_t irrDelta,
                                      bool allowRtcWake = false,
-                                     bool strictPhysicalWake = false) {
+                                     bool strictPhysicalWake = false,
+                                     uint32_t gpioWake = 0U,
+                                     bool allowTmrWake = false) {
     WakeStatus st;
     const uint16_t pm1Mask = allowRtcWake
         ? kPm1WakeStsMask
         : static_cast<uint16_t>(kPm1WakeStsMask & ~kPm1RtcSts);
     st.pm1Wake    = static_cast<uint16_t>(pm1Sts & pm1Mask);
     st.gpeWake    = gpePending;
+    st.gpioWake   = gpioWake;
     st.irrWake    = strictPhysicalWake ? 0U : irrDelta;
-    st.shouldWake = (st.pm1Wake != 0U || st.gpeWake != 0U || st.irrWake != 0U);
+    st.tmrWake    = allowTmrWake && ((pm1Sts & kPm1TmrSts) != 0U);
+    st.shouldWake = (st.pm1Wake != 0U || st.gpeWake != 0U || st.gpioWake != 0U ||
+                     st.irrWake != 0U || st.tmrWake);
     return st;
 }
 
@@ -697,11 +751,14 @@ inline const char *traceStageName(uint8_t stage) {
         case kTraceNone:              return "none";
         case kTraceBoot:              return "boot_init";
         case kTraceSleepAction:       return "sleep_action_start";
+        case kTraceD3Entered:         return "d3_entered";
         case kTraceDsmDispOff:        return "dsm_display_off";
         case kTraceDsmEntered:        return "dsm_entered";
         case kTraceSleepPlatform:     return "sleep_platform_enter";
         case kTraceHaltEnter:         return "halt_enter";
+        case kTraceSmuLogStart:       return "smu_log_start";
         case kTraceSmuHintOn:         return "smu_os_hint_1";
+        case kTraceIdleFirstWake:     return "idle_first_wake";
         case kTraceWakeLoopExit:      return "wake_loop_exit";
         case kTraceSmuHintOff:        return "smu_os_hint_0";
         case kTraceSleepPlatformExit: return "sleep_platform_exit";

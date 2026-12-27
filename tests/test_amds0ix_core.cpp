@@ -147,6 +147,33 @@ static void testIrrDeltaAndBagSafeWakeEval() {
     WakeStatus wsStrictGpe = evaluateWakeStatus(0U, (1U << 4), 0U, false, true);
     assert(wsStrictGpe.shouldWake && wsStrictGpe.gpeWake == (1U << 4));
 
+    // AMDI0030 GPIO Pin 0 (PWRB) physical wake works even with strictPhysicalWake=true
+    WakeStatus wsGpio = evaluateWakeStatus(0U, 0U, 0U, false, true, kAmdGpioWakeStsBit, false);
+    assert(wsGpio.shouldWake && wsGpio.gpioWake == kAmdGpioWakeStsBit && !wsGpio.tmrWake);
+
+    // Diagnostic PM1 timer rollover wake must stay ignored unless allowTmrWake=true
+    WakeStatus wsTmrBlocked = evaluateWakeStatus(kPm1TmrSts, 0U, 0U, false, false, 0U, false);
+    assert(!wsTmrBlocked.shouldWake && !wsTmrBlocked.tmrWake);
+
+    WakeStatus wsTmrAllowed = evaluateWakeStatus(kPm1TmrSts, 0U, 0U, false, true, 0U, true);
+    assert(wsTmrAllowed.shouldWake && wsTmrAllowed.tmrWake && wsTmrAllowed.pm1Wake == 0U);
+
+    // Pin 0 compute & detection helpers
+    assert(!computeAmdGpioPin0Wake(0x00000000U).valid);
+    assert(!computeAmdGpioPin0Wake(0xFFFFFFFFU).valid);
+    const uint32_t origPin0 = 0x10040100U; // Trigger/pull/debounce + stale INT_STS (bit 28)
+    const AmdGpioPin0Update pin0 = computeAmdGpioPin0Wake(origPin0);
+    assert(pin0.valid);
+    assert((pin0.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
+    assert((pin0.armVal & kAmdGpioStsMask) == kAmdGpioStsMask);
+    assert((pin0.armVal & 0x00040100U) == 0x00040100U); // Trigger/pull preserved
+    assert(pin0.restoreVal == 0x00040100U);             // W1C status bits cleared on restore
+
+    assert(detectAmdGpioPin0Wake(0xFFFFFFFFU, 0xFFFFFFFFU) == 0U);
+    assert(detectAmdGpioPin0Wake(0x00040100U, 0x00000000U) == 0U);
+    assert(detectAmdGpioPin0Wake(kAmdGpioIntStsBit, 0U) == kAmdGpioIntStsBit);
+    assert(detectAmdGpioPin0Wake(0x00040100U, 1U) == 1U);
+
     std::printf("PASS: testIrrDeltaAndBagSafeWakeEval\n");
 }
 
@@ -256,7 +283,19 @@ static void testWakeIoapicRteAndCmosTrace() {
 
     assert(std::strcmp(traceStageName(kTraceBoot), "boot_init") == 0);
     assert(std::strcmp(traceStageName(kTraceSleepAction), "sleep_action_start") == 0);
+    assert(std::strcmp(traceStageName(kTraceD3Entered), "d3_entered") == 0);
+    assert(std::strcmp(traceStageName(kTraceDsmDispOff), "dsm_display_off") == 0);
+    assert(std::strcmp(traceStageName(kTraceDsmEntered), "dsm_entered") == 0);
+    assert(std::strcmp(traceStageName(kTraceSleepPlatform), "sleep_platform_enter") == 0);
     assert(std::strcmp(traceStageName(kTraceHaltEnter), "halt_enter") == 0);
+    assert(std::strcmp(traceStageName(kTraceSmuLogStart), "smu_log_start") == 0);
+    assert(std::strcmp(traceStageName(kTraceSmuHintOn), "smu_os_hint_1") == 0);
+    assert(std::strcmp(traceStageName(kTraceIdleFirstWake), "idle_first_wake") == 0);
+    assert(std::strcmp(traceStageName(kTraceWakeLoopExit), "wake_loop_exit") == 0);
+    assert(std::strcmp(traceStageName(kTraceSmuHintOff), "smu_os_hint_0") == 0);
+    assert(std::strcmp(traceStageName(kTraceSleepPlatformExit), "sleep_platform_exit") == 0);
+    assert(std::strcmp(traceStageName(kTraceWakeAction), "wake_action_start") == 0);
+    assert(std::strcmp(traceStageName(kTraceDsmExited), "dsm_exited") == 0);
     assert(std::strcmp(traceStageName(kTracePublished), "telemetry_published") == 0);
     std::printf("PASS: testWakeIoapicRteAndCmosTrace\n");
 }
