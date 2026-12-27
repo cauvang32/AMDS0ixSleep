@@ -20,8 +20,13 @@ constexpr uint16_t kDevPhoenixIpu        = 0x1502U;
 constexpr uint16_t kDevPhoenixUsb4Nhi    = 0x1668U;
 constexpr uint16_t kDevPhoenixAcp        = 0x15E2U;
 constexpr uint16_t kDevPhoenixCcp        = 0x15C7U;
+constexpr uint16_t kDevPhoenixDummy      = 0x14ECU; // 67:00.0 & 68:00.0 Non-Essential Instrumentation
+constexpr uint16_t kDevPhoenixAzalia     = 0x15E3U; // 66:00.6 Ryzen HD Audio (unbound only)
 constexpr uint16_t kVendorAMDGraphics    = 0x1002U;
+constexpr uint16_t kDevPhoenixIgfx       = 0x15BFU; // 66:00.0 Radeon 780M (opt-in only)
 constexpr uint16_t kDevPhoenixHdmiAudio  = 0x1640U;
+constexpr uint16_t kVendorNVIDIA         = 0x10DEU;
+constexpr uint16_t kDevNvidiaAd107Audio  = 0x22BEU; // 01:00.1 RTX 4060 HDMI Audio (unbound only)
 
 constexpr uint8_t  kPciSmnIndexReg       = 0x60U;
 constexpr uint8_t  kPciSmnDataReg        = 0x64U;
@@ -43,8 +48,17 @@ constexpr uint32_t kFchS0i3ExitTimeHi    = 0x013CU;
 constexpr uint64_t kFchS0i3ClkMhz        = 48ULL;
 
 // AMD FCH AMDI0030 GPIO MMIO Offsets inside 0xFED81000..0xFED81FFF
-constexpr uint32_t kAmdGpioBaseOff       = 0x0500U; // 0xFED81500: Pin 0 control (PWRB)
-constexpr uint32_t kAmdGpioWakeSts0Off   = 0x07F8U; // 0xFED817F8: WAKE_INT_STATUS_REG0
+constexpr uint32_t kAmdGpioBaseOff       = 0x0500U; // 0xFED81500: Pin 0 control (PWRB + LID0)
+constexpr uint32_t kAmdGpioPin0Off       = 0x0500U; // Pin 0: PWRB + LID0 (Edge, ActiveHigh)
+constexpr uint32_t kAmdGpioPin54Idx      = 54U;
+constexpr uint32_t kAmdGpioPin54Off      = 0x0500U + (kAmdGpioPin54Idx * 4U); // 0x05D8: MP2C + PWRB
+constexpr uint32_t kAmdGpioMasterOff     = 0x05FCU; // 0xFED815FC: WAKE_INT_MASTER_REG (index 63)
+constexpr uint32_t kAmdGpioMasterEoiBit  = (1U << 29); // EOI_MASK
+constexpr uint32_t kAmdGpioWakeSts0Off   = 0x07F8U; // 0xFED817F8: WAKE_INT_STATUS_REG0 (Pin 0 = bit 0)
+constexpr uint32_t kAmdGpioWakeSts1Off   = 0x07FCU; // 0xFED817FC: WAKE_INT_STATUS_REG1 (Pin 54 = bit 22)
+constexpr uint32_t kAmdGpioTrigMask      = (7U << 8);  // ACTIVE_LEVEL[10:9] + LEVEL_TRIG[8]
+constexpr uint32_t kAmdGpioTrigEdgeHigh  = 0U;         // Edge, ActiveHigh (SSDT_15 Pin 0)
+constexpr uint32_t kAmdGpioTrigEdgeLow   = (1U << 9);  // Edge, ActiveLow  (SSDT_15 Pin 54)
 constexpr uint32_t kAmdGpioIntEnBit      = (1U << 11);
 constexpr uint32_t kAmdGpioIntMaskBit    = (1U << 12); // 1 = unmasked
 constexpr uint32_t kAmdGpioWakeS0i3Bit   = (1U << 13);
@@ -52,6 +66,8 @@ constexpr uint32_t kAmdGpioIntStsBit     = (1U << 28); // W1C
 constexpr uint32_t kAmdGpioWakeStsBit    = (1U << 29); // W1C
 constexpr uint32_t kAmdGpioStsMask       = kAmdGpioIntStsBit | kAmdGpioWakeStsBit;
 constexpr uint32_t kAmdGpioWakeArmBits   = kAmdGpioIntEnBit | kAmdGpioIntMaskBit | kAmdGpioWakeS0i3Bit;
+constexpr uint32_t kGpioWakeSrcPin0      = (1U << 0);
+constexpr uint32_t kGpioWakeSrcPin54     = (1U << 1);
 
 // PCI Power Management Control/Status (PMCSR) bits
 constexpr uint16_t kPciPmcsrStateMask    = 0x0003U;
@@ -101,19 +117,37 @@ constexpr uint32_t kSmuRespOk                = 0x01U;
 constexpr uint32_t kSmuMetricsSize           = 0x250U; // 592 bytes
 constexpr uint32_t kSmuDramMapSize           = 0x1000U;
 
-// AMD C-State & LAPIC MSRs
+// AMD C-State, LAPIC, EC & HPET Constants
 constexpr uint32_t kMsrApicBase          = 0x0000001BU;
 constexpr uint64_t kApicBaseX2Apic       = (1ULL << 10);
 constexpr uint32_t kLapicPhysBase        = 0xFEE00000U;
 constexpr uint32_t kLapicMapSize         = 0x1000U;
 constexpr uint32_t kLapicIrrBase         = 0x200U;
 constexpr uint32_t kMsrX2ApicIrrBase     = 0x820U;
+constexpr uint8_t  kDefaultLapicPmVec    = 0xDEU;
+
+constexpr uint32_t kMaxCpus              = 64U;
+constexpr uint32_t kWakeRunning          = 0xAABBCCDDU;
+constexpr uint32_t kWakeWaiting          = 0xFFFFFFFFU;
+constexpr uint32_t kWakeGo               = 0x31412718U;
 
 constexpr uint32_t kMsrAmdCStateAddr     = 0xC0010073U; // MSRC001_0073 CStateIoBaseAddr
+constexpr uint32_t kMsrAmdPc6En          = 0xC0010292U; // MSRC001_0292 bit 32 = PC6En
+constexpr uint64_t kAmdPc6EnBit          = (1ULL << 32);
 constexpr uint16_t kDefaultCStateBase    = 0x0413U;     // +1=0x414(C2), +2=0x415(C3)
 constexpr uint16_t kDefaultPmTmrPort     = 0x0808U;
 constexpr uint32_t kPmTmrMask24          = 0x00FFFFFFU;
 constexpr uint32_t kPmTmrFastSpinTicks   = 716U;        // ~200 us at 3.579545 MHz
+
+constexpr uint16_t kEcDataPort           = 0x0062U;
+constexpr uint16_t kEcCmdPort            = 0x0066U;
+constexpr uint8_t  kEcQueryCmd           = 0x84U;
+constexpr uint8_t  kEcObfBit             = (1U << 0);
+constexpr uint8_t  kEcIbfBit             = (1U << 1);
+constexpr uint8_t  kEcSciEvtBit          = (1U << 5);
+
+constexpr uint64_t kHpetPhysBase         = 0xFED00000ULL;
+constexpr uint32_t kHpetMapSize          = 0x1000U;
 
 // I/O APIC MMIO & Wake Routing Constants (AMD Phoenix FCH)
 constexpr uint32_t kIoapicPhysBase       = 0xFEC00000U;
@@ -218,6 +252,49 @@ inline constexpr Lps0DsmCall kLps0ExitSequence[] = {
     { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnDisplayOn) },
     { Lps0DsmVendor::Amd,       static_cast<uint8_t>(kAmdFnDisplayOn) },
 };
+
+struct Lps0RevSelection {
+    uint32_t mask = 0;
+    uint32_t rev  = 0;
+};
+
+/// Prefer rev 2 whenever it exposes requiredFnBit (e.g. AMD rev 2 -> 0x3F vs rev 0 -> 0x03 on FA507XV).
+inline Lps0RevSelection selectLps0DsmRevision(uint32_t maskRev0,
+                                              uint32_t maskRev2,
+                                              uint32_t requiredFnBit) {
+    if ((maskRev2 & requiredFnBit) != 0U &&
+        ((maskRev0 & requiredFnBit) == 0U || maskRev2 > maskRev0)) {
+        return { maskRev2, 2U };
+    }
+    if (maskRev0 != 0U) {
+        return { maskRev0, 0U };
+    }
+    if (maskRev2 != 0U) {
+        return { maskRev2, 2U };
+    }
+    return { 0U, 0U };
+}
+
+constexpr uint32_t kAsusWmiMethodDsts       = 0x53545344U; // 'DSTS'
+constexpr uint32_t kAsusWmiMethodDevs       = 0x53564544U; // 'DEVS'
+constexpr uint32_t kAsusWmiDevIdKbdBacklight = 0x00050021U;
+
+struct KbdBacklightSuspendPlan {
+    bool     shouldTurnOff = false;
+    uint32_t restoreLevel  = 0;
+};
+
+/// Decode ATKD DSTS(0x00050021) raw brightness value; turn off only if > 0 and valid.
+inline KbdBacklightSuspendPlan computeKbdBacklightSuspend(uint32_t dstsRaw) {
+    if (dstsRaw == 0xFFFFFFFEU || dstsRaw == 0xFFFFFFFFU) {
+        return { false, 0U };
+    }
+    const uint32_t level = dstsRaw & 0x7FU;
+    if (level == 0U) {
+        return { false, 0U };
+    }
+    return { true, 0x80U | level };
+}
 
 // -----------------------------------------------------------------------------
 // ACPICA ACPI_TABLE_FADT & AMD SMU Metrics Table Layouts
@@ -334,12 +411,18 @@ struct Config {
     bool     noPmc      = false;
     bool     noMetrics  = false; // amds0ix_nometrics=1 disables DRAM metrics readback
     bool     ecWake     = true;  // GPE 0x4 (EC0/Lid) wake
-    bool     gpioWake   = true;  // amds0ix_gpio_wake=0 disables IRQ 7 (pinctrl_amd) IOAPIC unmask
+    bool     gpioWake   = true;  // amds0ix_gpio_wake=0 disables AMDI0030 Pin 0/54 + IRQ 7 wake
     bool     apC3       = true;  // amds0ix_apc3=0 disables AP C3/CC6 parking during sleep
     bool     d3Unbound  = true;  // amds0ix_d3unbound=0 disables D3hot for driverless PCI endpoints
     bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
     bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE+GPIO only)
     bool     tmrWake    = false; // amds0ix_tmr_wake=1: opt-in ~2.34s PM1 timer rollover SCI diagnostic wake
+    bool     pmReg      = true;  // amds0ix_pmreg=0 falls back to Lilu _pmCPUHalt hook instead of pmKextRegister(102)
+    bool     kbdBl      = true;  // amds0ix_kbdbl=0 disables ATKD 0x00050021 keyboard backlight sleep/wake toggle
+    bool     ecDrain    = true;  // amds0ix_ec_drain=0 disables draining pending EC 0x66 SCI_EVT before BSP halt
+    bool     pc6        = true;  // amds0ix_pc6=0 disables MSR 0xC0010292 bit 32 PC6 check before CC6 halt
+    bool     hpetFix    = true;  // amds0ix_hpet_fix=0 disables stopped HPET comparator standing-match clear
+    bool     d3Igfx     = false; // amds0ix_d3igpu=1 opts in transitioning unbound Radeon 780M (1002:15bf) to D3hot
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
     uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
@@ -393,32 +476,39 @@ inline uint64_t computeFchS0i3ResidencyUs(uint32_t entryLo, uint32_t entryHi,
 }
 
 /// Decide whether a driverless PCI endpoint should be transitioned to D3hot during S0ix.
-/// Excludes displays, memory controllers, bridges/root ports, system peripherals (IOMMU),
-/// and AMD Phoenix dummy/non-essential instrumentation functions.
+/// Excludes memory controllers, bridges/root ports, system peripherals (IOMMU),
+/// and bound displays/GPUs (unless unbound Radeon 780M opt-in is explicitly enabled).
 inline bool shouldPutUnboundPciInD3(uint32_t classCode24,
                                     uint16_t vendorId,
                                     uint16_t deviceId,
                                     bool hasClient,
-                                    bool hasPmCap) {
+                                    bool hasPmCap,
+                                    bool allowUnboundIgfx = false) {
     if (hasClient || !hasPmCap || vendorId == 0x0000U || vendorId == 0xFFFFU) {
         return false;
+    }
+    const uint8_t baseClass = static_cast<uint8_t>((classCode24 >> 16) & 0xFFU);
+    if (baseClass == 0x05U || baseClass == 0x06U || baseClass == 0x08U) {
+        return false;
+    }
+    if (baseClass == 0x03U) {
+        return allowUnboundIgfx &&
+               vendorId == kVendorAMDGraphics &&
+               deviceId == kDevPhoenixIgfx;
     }
     const bool knownAmdDevice =
         vendorId == kVendorAMD &&
         (deviceId == kDevPhoenixIpu ||
          deviceId == kDevPhoenixUsb4Nhi ||
          deviceId == kDevPhoenixAcp ||
-         deviceId == kDevPhoenixCcp);
+         deviceId == kDevPhoenixCcp ||
+         deviceId == kDevPhoenixDummy ||
+         deviceId == kDevPhoenixAzalia);
     const bool knownAmdGraphicsAudio =
         vendorId == kVendorAMDGraphics && deviceId == kDevPhoenixHdmiAudio;
-    if (!knownAmdDevice && !knownAmdGraphicsAudio) {
-        return false;
-    }
-    const uint8_t baseClass = static_cast<uint8_t>((classCode24 >> 16) & 0xFFU);
-    if (baseClass == 0x03U || baseClass == 0x05U || baseClass == 0x06U || baseClass == 0x08U) {
-        return false;
-    }
-    return true;
+    const bool knownNvidiaAudio =
+        vendorId == kVendorNVIDIA && deviceId == kDevNvidiaAd107Audio;
+    return knownAmdDevice || knownAmdGraphicsAudio || knownNvidiaAudio;
 }
 
 /// Replace the PMCSR power state without replaying its write-one-to-clear PME_Status bit.
@@ -473,32 +563,49 @@ inline uint32_t computeIrrDelta(const uint32_t cur[7], const uint32_t snap[7]) {
     return 0U;
 }
 
-struct AmdGpioPin0Update {
-    bool     valid      = false;
-    uint32_t armVal     = 0;
-    uint32_t restoreVal = 0;
+struct AmdGpioPinUpdate {
+    bool     valid         = false;
+    uint32_t armVal        = 0;
+    uint32_t restoreW1cVal = 0;
 };
 
-/// Compute AMDI0030 GPIO Pin 0 (PWRB) control register values to arm S0i3/IRQ wake
-/// while preserving trigger/polarity/pull bits, and to restore without W1C status bits.
-inline AmdGpioPin0Update computeAmdGpioPin0Wake(uint32_t origReg) {
-    if (origReg == 0x00000000U || origReg == 0xFFFFFFFFU) {
+/// Compute AMDI0030 GPIO pin control register values to arm S0i3/IRQ wake with explicit
+/// trigger/polarity (SSDT_15 Pin 0 Edge/ActiveHigh, Pin 54 Edge/ActiveLow), and to
+/// W1C-clear any latched INT_STS/WAKE_STS bits when restoring origReg on wake.
+inline AmdGpioPinUpdate computeAmdGpioPinWake(uint32_t origReg, uint32_t triggerBits) {
+    if (origReg == 0xFFFFFFFFU) {
         return { false, origReg, origReg };
     }
-    const uint32_t armVal     = origReg | kAmdGpioWakeArmBits | kAmdGpioStsMask;
-    const uint32_t restoreVal = origReg & ~kAmdGpioStsMask;
-    return { true, armVal, restoreVal };
+    const uint32_t armVal =
+        (origReg & ~kAmdGpioTrigMask) |
+        (triggerBits & kAmdGpioTrigMask) |
+        kAmdGpioWakeArmBits |
+        kAmdGpioStsMask;
+    const uint32_t restoreW1cVal = origReg | kAmdGpioStsMask;
+    return { true, armVal, restoreW1cVal };
 }
 
-/// Detect whether AMDI0030 GPIO Pin 0 (PWRB) has pending INT_STS (28), WAKE_STS (29),
-/// or WAKE_INT_STATUS_REG0 bit 0 set. Ignores invalid 0xFFFFFFFF MMIO reads.
-inline uint32_t detectAmdGpioPin0Wake(uint32_t pin0Reg, uint32_t wakeSts0) {
+/// Detect whether AMDI0030 GPIO Pin 0 (PWRB/LID0) or Pin 54 (MP2C/PWRB) has pending INT_STS (28),
+/// WAKE_STS (29), or WAKE_INT_STATUS_REG0/1 bit set. Ignores invalid 0xFFFFFFFF MMIO reads.
+inline uint32_t detectAmdGpioWake(uint32_t pin0Reg,
+                                  uint32_t pin54Reg,
+                                  uint32_t wakeSts0,
+                                  uint32_t wakeSts1) {
     uint32_t mask = 0U;
-    if (pin0Reg != 0xFFFFFFFFU) {
-        mask |= (pin0Reg & kAmdGpioStsMask);
+    if ((pin0Reg != 0xFFFFFFFFU && (pin0Reg & kAmdGpioStsMask) != 0U) ||
+        (wakeSts0 != 0xFFFFFFFFU && (wakeSts0 & 1U) != 0U)) {
+        mask |= kGpioWakeSrcPin0;
+        if (pin0Reg != 0xFFFFFFFFU) {
+            mask |= (pin0Reg & kAmdGpioStsMask);
+        }
     }
-    if (wakeSts0 != 0xFFFFFFFFU) {
-        mask |= (wakeSts0 & 1U);
+    constexpr uint32_t kPin54Wsts1Bit = (1U << (kAmdGpioPin54Idx - 32U));
+    if ((pin54Reg != 0xFFFFFFFFU && (pin54Reg & kAmdGpioStsMask) != 0U) ||
+        (wakeSts1 != 0xFFFFFFFFU && (wakeSts1 & kPin54Wsts1Bit) != 0U)) {
+        mask |= kGpioWakeSrcPin54;
+        if (pin54Reg != 0xFFFFFFFFU) {
+            mask |= (pin54Reg & kAmdGpioStsMask);
+        }
     }
     return mask;
 }

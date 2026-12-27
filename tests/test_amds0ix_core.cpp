@@ -147,9 +147,9 @@ static void testIrrDeltaAndBagSafeWakeEval() {
     WakeStatus wsStrictGpe = evaluateWakeStatus(0U, (1U << 4), 0U, false, true);
     assert(wsStrictGpe.shouldWake && wsStrictGpe.gpeWake == (1U << 4));
 
-    // AMDI0030 GPIO Pin 0 (PWRB) physical wake works even with strictPhysicalWake=true
-    WakeStatus wsGpio = evaluateWakeStatus(0U, 0U, 0U, false, true, kAmdGpioWakeStsBit, false);
-    assert(wsGpio.shouldWake && wsGpio.gpioWake == kAmdGpioWakeStsBit && !wsGpio.tmrWake);
+    // AMDI0030 GPIO Pin 0 (PWRB/LID0) & Pin 54 (MP2C/PWRB) physical wake
+    WakeStatus wsGpio = evaluateWakeStatus(0U, 0U, 0U, false, true, kGpioWakeSrcPin0 | kAmdGpioWakeStsBit, false);
+    assert(wsGpio.shouldWake && (wsGpio.gpioWake & kGpioWakeSrcPin0) != 0U && !wsGpio.tmrWake);
 
     // Diagnostic PM1 timer rollover wake must stay ignored unless allowTmrWake=true
     WakeStatus wsTmrBlocked = evaluateWakeStatus(kPm1TmrSts, 0U, 0U, false, false, 0U, false);
@@ -158,21 +158,38 @@ static void testIrrDeltaAndBagSafeWakeEval() {
     WakeStatus wsTmrAllowed = evaluateWakeStatus(kPm1TmrSts, 0U, 0U, false, true, 0U, true);
     assert(wsTmrAllowed.shouldWake && wsTmrAllowed.tmrWake && wsTmrAllowed.pm1Wake == 0U);
 
-    // Pin 0 compute & detection helpers
-    assert(!computeAmdGpioPin0Wake(0x00000000U).valid);
-    assert(!computeAmdGpioPin0Wake(0xFFFFFFFFU).valid);
-    const uint32_t origPin0 = 0x10040100U; // Trigger/pull/debounce + stale INT_STS (bit 28)
-    const AmdGpioPin0Update pin0 = computeAmdGpioPin0Wake(origPin0);
+    // Pin 0 (Edge/ActiveHigh) & Pin 54 (Edge/ActiveLow) compute & W1C restore helpers
+    assert(!computeAmdGpioPinWake(0xFFFFFFFFU, kAmdGpioTrigEdgeHigh).valid);
+    const AmdGpioPinUpdate pin0Zero = computeAmdGpioPinWake(0x00000000U, kAmdGpioTrigEdgeHigh);
+    assert(pin0Zero.valid);
+    assert((pin0Zero.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
+    assert((pin0Zero.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeHigh);
+    assert(pin0Zero.restoreW1cVal == kAmdGpioStsMask);
+
+    const uint32_t origPin0 = 0x10040200U; // Previously misconfigured level/active-low + stale INT_STS
+    const AmdGpioPinUpdate pin0 = computeAmdGpioPinWake(origPin0, kAmdGpioTrigEdgeHigh);
     assert(pin0.valid);
     assert((pin0.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
     assert((pin0.armVal & kAmdGpioStsMask) == kAmdGpioStsMask);
-    assert((pin0.armVal & 0x00040100U) == 0x00040100U); // Trigger/pull preserved
-    assert(pin0.restoreVal == 0x00040100U);             // W1C status bits cleared on restore
+    assert((pin0.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeHigh); // Forced Edge, ActiveHigh per SSDT_15
+    assert((pin0.armVal & 0x00040000U) == 0x00040000U);              // Pull/debounce preserved
+    assert(pin0.restoreW1cVal == (origPin0 | kAmdGpioStsMask));       // W1C clears latched status on restore
 
-    assert(detectAmdGpioPin0Wake(0xFFFFFFFFU, 0xFFFFFFFFU) == 0U);
-    assert(detectAmdGpioPin0Wake(0x00040100U, 0x00000000U) == 0U);
-    assert(detectAmdGpioPin0Wake(kAmdGpioIntStsBit, 0U) == kAmdGpioIntStsBit);
-    assert(detectAmdGpioPin0Wake(0x00040100U, 1U) == 1U);
+    const uint32_t origPin54 = 0x00000000U;
+    const AmdGpioPinUpdate pin54 = computeAmdGpioPinWake(origPin54, kAmdGpioTrigEdgeLow);
+    assert(pin54.valid);
+    assert((pin54.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
+    assert((pin54.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeLow); // Edge, ActiveLow per SSDT_15 Pin 0x36
+    assert(pin54.restoreW1cVal == kAmdGpioStsMask);
+
+    assert(detectAmdGpioWake(0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU) == 0U);
+    assert(detectAmdGpioWake(0x00040100U, 0x00040200U, 0U, 0U) == 0U);
+    assert((detectAmdGpioWake(kAmdGpioIntStsBit, 0U, 0U, 0U) & (kGpioWakeSrcPin0 | kAmdGpioIntStsBit)) ==
+           (kGpioWakeSrcPin0 | kAmdGpioIntStsBit));
+    assert(detectAmdGpioWake(0x00040100U, 0U, 1U, 0U) == kGpioWakeSrcPin0);
+    assert((detectAmdGpioWake(0U, kAmdGpioWakeStsBit, 0U, 0U) & (kGpioWakeSrcPin54 | kAmdGpioWakeStsBit)) ==
+           (kGpioWakeSrcPin54 | kAmdGpioWakeStsBit));
+    assert(detectAmdGpioWake(0U, 0U, 0U, (1U << (kAmdGpioPin54Idx - 32U))) == kGpioWakeSrcPin54);
 
     std::printf("PASS: testIrrDeltaAndBagSafeWakeEval\n");
 }
@@ -362,27 +379,58 @@ static void testFchS0i3Residency() {
     std::printf("PASS: testFchS0i3Residency\n");
 }
 
+static void testSelectLps0DsmRevisionAndKbdBacklight() {
+    // FA507XV SSDT_22: AMD UUID returns 0x03 at rev 0 and 0x3F (fn 2..5 enabled!) at rev 2.
+    const Lps0RevSelection amdSel = selectLps0DsmRevision(0x03U, 0x3FU, (1U << kAmdFnEntry));
+    assert(amdSel.rev == 2U && amdSel.mask == 0x3FU);
+
+    // MSFT UUID returns 0x1F9 at rev 0 and rev 2 -> keep rev 0.
+    const Lps0RevSelection msftSel = selectLps0DsmRevision(0x1F9U, 0x1F9U, (1U << kMsftFnEntry));
+    assert(msftSel.rev == 0U && msftSel.mask == 0x1F9U);
+
+    // Fallback to rev 0 if rev 2 does not expose requiredFnBit.
+    const Lps0RevSelection fallbackSel = selectLps0DsmRevision(0x03U, 0x00U, (1U << kAmdFnEntry));
+    assert(fallbackSel.rev == 0U && fallbackSel.mask == 0x03U);
+
+    // ATKD 0x00050021 keyboard backlight suspend/restore logic
+    const KbdBacklightSuspendPlan kbdOn = computeKbdBacklightSuspend(0x00010082U);
+    assert(kbdOn.shouldTurnOff && kbdOn.restoreLevel == 0x82U);
+
+    const KbdBacklightSuspendPlan kbdOff = computeKbdBacklightSuspend(0x00010080U);
+    assert(!kbdOff.shouldTurnOff && kbdOff.restoreLevel == 0U);
+
+    assert(!computeKbdBacklightSuspend(0xFFFFFFFEU).shouldTurnOff);
+    assert(!computeKbdBacklightSuspend(0xFFFFFFFFU).shouldTurnOff);
+    std::printf("PASS: testSelectLps0DsmRevisionAndKbdBacklight\n");
+}
+
 static void testUnboundPciD3FilterAndPmcsr() {
-    // Only the known FA507XV Phoenix functions are forced into D3hot.
-    assert(shouldPutUnboundPciInD3(0x118000U, kVendorAMD, kDevPhoenixIpu, false, true)); // 67:00.1 IPU
-    assert(shouldPutUnboundPciInD3(0x0C0340U, kVendorAMD, kDevPhoenixUsb4Nhi, false, true)); // 68:00.5 USB4 NHI
-    assert(shouldPutUnboundPciInD3(0x048000U, kVendorAMD, kDevPhoenixAcp, false, true)); // 66:00.5 ACP
-    assert(shouldPutUnboundPciInD3(0x108000U, kVendorAMD, kDevPhoenixCcp, false, true)); // 66:00.2 CCP
-    assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMDGraphics, kDevPhoenixHdmiAudio, false, true)); // HDMI Audio
+    // Known unbound FA507XV Phoenix + AD107 audio endpoints are placed in D3hot.
+    assert(shouldPutUnboundPciInD3(0x118000U, kVendorAMD, kDevPhoenixIpu, false, true));       // 67:00.1 IPU
+    assert(shouldPutUnboundPciInD3(0x0C0340U, kVendorAMD, kDevPhoenixUsb4Nhi, false, true));   // 68:00.5 USB4 NHI
+    assert(shouldPutUnboundPciInD3(0x048000U, kVendorAMD, kDevPhoenixAcp, false, true));       // 66:00.5 ACP
+    assert(shouldPutUnboundPciInD3(0x108000U, kVendorAMD, kDevPhoenixCcp, false, true));       // 66:00.2 CCP
+    assert(shouldPutUnboundPciInD3(0x130000U, kVendorAMD, kDevPhoenixDummy, false, true));     // 67/68:00.0 Dummy Func
+    assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMD, kDevPhoenixAzalia, false, true));    // 66:00.6 Ryzen HD Audio
+    assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMDGraphics, kDevPhoenixHdmiAudio, false, true)); // 66:00.1 HDMI Audio
+    assert(shouldPutUnboundPciInD3(0x040300U, kVendorNVIDIA, kDevNvidiaAd107Audio, false, true));      // 01:00.1 AD107 Audio
+
+    // Radeon 780M iGPU (1002:15bf) is ONLY included when opt-in allowUnboundIgfx=true & unbound
+    assert(!shouldPutUnboundPciInD3(0x030000U, kVendorAMDGraphics, kDevPhoenixIgfx, false, true, false));
+    assert(shouldPutUnboundPciInD3(0x030000U, kVendorAMDGraphics, kDevPhoenixIgfx, false, true, true));
+    assert(!shouldPutUnboundPciInD3(0x030000U, kVendorAMDGraphics, kDevPhoenixIgfx, true, true, true));
 
     // Devices that MUST be skipped:
     assert(!shouldPutUnboundPciInD3(0x118000U, kVendorAMD, 0x9999U, false, true)); // Unknown endpoint
-    assert(!shouldPutUnboundPciInD3(0x118000U, 0x10DEU, 0x9999U, false, true)); // Unrecognized vendor
-    assert(!shouldPutUnboundPciInD3(0x030000U, 0x1002U, 0x15BFU, false, true)); // Display VGA (Phoenix)
-    assert(!shouldPutUnboundPciInD3(0x030000U, 0x10DEU, 0x28E0U, false, true)); // NVIDIA RTX 4060
-    assert(!shouldPutUnboundPciInD3(0x060400U, 0x1022U, 0x14EDU, false, true)); // PCIe GPP bridge
-    assert(!shouldPutUnboundPciInD3(0x080600U, 0x1022U, 0x14E9U, false, true)); // IOMMU
-    assert(!shouldPutUnboundPciInD3(0x050000U, 0x1022U, 0x14F0U, false, true)); // Memory
-    assert(!shouldPutUnboundPciInD3(0x130000U, 0x1022U, 0x14ECU, false, true)); // Phoenix Dummy Func
-    assert(!shouldPutUnboundPciInD3(0x060000U, 0x1022U, 0x14EAU, false, true)); // Phoenix Dummy Host
-    assert(!shouldPutUnboundPciInD3(0x0C0330U, 0x1022U, 0x15B9U, true, true));  // Bound XHC0 (hasClient=true)
-    assert(!shouldPutUnboundPciInD3(0x118000U, 0x1022U, 0x1502U, false, false));// Missing PM cap
-    assert(!shouldPutUnboundPciInD3(0x118000U, 0xFFFFU, 0xFFFFU, false, true)); // Unpopulated bus read
+    assert(!shouldPutUnboundPciInD3(0x118000U, kVendorNVIDIA, 0x9999U, false, true)); // Unrecognized NVIDIA ID
+    assert(!shouldPutUnboundPciInD3(0x030000U, kVendorNVIDIA, 0x28E0U, false, true, true)); // NVIDIA RTX 4060
+    assert(!shouldPutUnboundPciInD3(0x060400U, kVendorAMD, 0x14EDU, false, true)); // PCIe GPP bridge
+    assert(!shouldPutUnboundPciInD3(0x080600U, kVendorAMD, 0x14E9U, false, true)); // IOMMU
+    assert(!shouldPutUnboundPciInD3(0x050000U, kVendorAMD, 0x14F0U, false, true)); // Memory
+    assert(!shouldPutUnboundPciInD3(0x060000U, kVendorAMD, 0x14EAU, false, true)); // Phoenix Dummy Host
+    assert(!shouldPutUnboundPciInD3(0x0C0330U, kVendorAMD, 0x15B9U, true, true));  // Bound XHC0 (hasClient=true)
+    assert(!shouldPutUnboundPciInD3(0x118000U, kVendorAMD, 0x1502U, false, false));// Missing PM cap
+    assert(!shouldPutUnboundPciInD3(0x118000U, 0xFFFFU, 0xFFFFU, false, true));    // Unpopulated bus read
 
     // PMCSR D3hot + W1C PME_Status & restore checks
     assert(computeD3HotPmcsr(0x0108U) == 0x800BU); // Clears PME_En (0x100), sets D3hot (3), sets PME_Sts (0x8000)
@@ -409,6 +457,7 @@ int main() {
     testWakeIoapicRteAndCmosTrace();
     testExtractCpuHaltStateOffset();
     testFchS0i3Residency();
+    testSelectLps0DsmRevisionAndKbdBacklight();
     testUnboundPciD3FilterAndPmcsr();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;

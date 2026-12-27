@@ -7,7 +7,7 @@ extern kern_return_t AMDS0ixSleep_kern_start(kmod_info_t *ki, void *data);
 extern kern_return_t AMDS0ixSleep_kern_stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(local.AMDS0ixSleep, "1.5.2", _start, _stop)
+KMOD_EXPLICIT_DECL(local.AMDS0ixSleep, "1.6.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = AMDS0ixSleep_kern_start;
 __private_extern__ kmod_stop_func_t  *_antimain = AMDS0ixSleep_kern_stop;

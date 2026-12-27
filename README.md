@@ -6,7 +6,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.5.2`)
+## Components & Features (`v1.6.0`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
@@ -16,12 +16,16 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.5.2 — Lilu Plugin)**
-   - **What's New in `v1.5.2` (`AMDI0030` GPIO Pin 0 Wake + Diagnostic Auto-Wake + 16-Stage CMOS Trace):**
-     - **AMD GPIO Pin 0 (`AMDI0030`) Physical Power Button (`PWRB`) Wake:** On FA507XV, FADT `ff_pwr_btn` is invalid and `\_SB_.PWRB` wakes via AMD FCH `AMDI0030` GPIO Pin 0 (`0xFED81500` on `IRQ 7`), whereas `VoodooGPIOAMD` only arms I2C client pins. `AMDS0ixSleep` now arms Pin 0 (`IntEn | IntMask | WakeS0i3`), checks `INT_STS`/`WAKE_STS`/`WAKE_INT_STATUS_REG0`, and cleanly restores it on wake (`AmdGpioPresent`, `GpioPin0Before/During`, `LastWakeGpio`).
-     - **Opt-In Diagnostic Timer Auto-Wake (`amds0ix_tmr_wake=1`, default `0`):** Arms `PM1_EN.TMR_EN` (~2.34s PM timer rollover) for unattended sleep/wake trace capture without hard resets; strictly disabled (`0`) by default so normal sleep stays bag-safe.
-     - **Granular 16-Stage CMOS Trace (`0xA0..0xAF`):** Adds `d3_entered` (`0xA2`), `smu_log_start` (`0xA7`), and `idle_first_wake` (`0xA9`) alongside the existing stages (`0xA0..0xAF`).
-     - **Note on `asusctld` / `AsusBridge.kext`:** If `org.asuscontrol.daemon` (`asusctld`) spams `DEVS 0x00120075` EC queries into sleep transitions, unload it (`launchctl bootout gui/$(id -u)/org.asuscontrol.daemon`) during S0ix bring-up tests.
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.0 — Lilu Plugin)**
+   - **What's New in `v1.6.0` (6 Root-Cause Hardware & XNU Fixes for FA507XV):**
+     - **Native XNU `pmKextRegister(102)` Fast 64-Bit AP Resume:** Registers XNU's native PM dispatch callbacks (`pmCPUHalt`, `exitHalt`, `exitHaltToOff`, `pmIPIHandler`) while keeping `MachineIdle = nullptr`. All 15 Zen 4 secondary CPUs remain in 64-bit long mode during sleep and resume in microseconds via `amdPmExitHalt` (`kWakeGo` + direct LAPIC `0xDE` PM IPI) straight into `_i386_init_slave_fast` instead of falling back to real-mode `INIT-SIPI-SIPI` `_intel_startCPU` (`call _halt_cpu`). (`amds0ix_pmreg=0` restores the Lilu `_pmCPUHalt` hook fallback.)
+     - **Complete `AMDI0030` GPIO Pin 0 & Pin 54 S0i3 Wake + W1C + `EOI_MASK` + `_EVT` / `FullWake`:** On FA507XV, both `PWRB` and `LID0` wake via `AMDI0030` GPIO Pin 0 (`Edge, ActiveHigh`, `_EVT(0)` notifies both) and `MP2C`/`PWRB` via Pin 54 (`Edge, ActiveLow`), which `VoodooGPIOAMD` clears at boot (`& 0xFFFF07FF`). `v1.6.0` arms Pin 0 and Pin 54 with exact trigger polarity, W1C-clears latched status (`orig | 0x30000000`), pulses `WAKE_INT_MASTER_REG` (`0xFED815FC` bit 29 `EOI_MASK`) on exit so level `IRQ 7` de-asserts cleanly, evaluates `\_SB.GPIO._EVT`, and calls `IOPMrootDomain::reportUserInput()` so macOS promotes `DarkWake -> FullWake` and turns the display on.
+     - **`PEP._DSM` AMD UUID Revision `2` (`0x3F`) + ASUS `ATKD` Keyboard Backlight Toggle:** Probes AMD LPS0 `_DSM` at revision `2` (`0x3F` instead of rev `0`'s `0x03`) so FA507XV executes AMD functions `2..5` (`Entry`/`Exit`/`DisplayOff`/`DisplayOn`), and suspends/restores the ASUS keyboard backlight cleanly via `\_SB.ATKD.WMNB` (`DSTS`/`DEVS` `0x00050021`).
+     - **AMD Phoenix Hardware Halt Hygiene:** Drains pending EC `0x66` `SCI_EVT` queries before halt (`amds0ix_ec_drain`), flushes `PM_TMR` (`0x808`) after `0x414`/`0x415`, asserts `PC6En` (MSR `0xC0010292` bit 32, `amds0ix_pc6`), clears stopped HPET standing matches (`0xFED00000`, `amds0ix_hpet_fix`), W1C-clears `PM1_STS.RTC_STS` before restoring `PM1_EN`, and expands `D3hot` cleanup for driverless `1022:14ec`, `1022:15e3`, and `10de:22be` (plus opt-in `amds0ix_d3igpu=1` for `1002:15bf` Radeon 780M with full PCI header restore).
+   - **Important Notes During Sleep Bring-Up on FA507XV:**
+     - **Stop `asusctld` before testing sleep:** `org.asuscontrol.daemon` (`/usr/local/bin/asusctld`) polls `DEVS 0x00120075` hundreds of times per second including during sleep entry. Unload it (`launchctl bootout gui/$(id -u)/org.asuscontrol.daemon`) during S0ix testing.
+     - **Zero-hard-reset self-wake verification:** Boot once with `amds0ix_trace=0x88 amds0ix_tmr_wake=1` (`PM1_EN.TMR_EN` ~2.34s rollover) before testing manual Power Button / Lid wake; remove `amds0ix_tmr_wake=1` before normal use or bag transport.
+     - **NullMoth `NVRM.kext` isolation:** If the kernel resumes cleanly (fans/keyboard/SSH come back) while the internal eDP stays black on RTX 4060, add `-nvrmnopm` temporarily to confirm whether NullMoth's eDP resume needs isolation.
    - **In `v1.5.1` (PR #1 Hardening + `v1.5.0` Linux `s2idle`/`amd_pmc` Parity):**
      - Matches upstream Linux `soc15_ip_blk` IP names/bit positions; telemetry reports all 22 entries, including VPE bit 21, while Linux's Phoenix `num_ips=21` iteration omits that final entry. This exposes real `FA507XV` blockers such as `IPU`, `USB4_0`, `USB4_1`, `USB3_4`, `DF`, and `VDD`. It also adds direct **FCH SSC 48 MHz hardware S0i3 residency** readback (`FchS0i3ResidencyUs` at `0xFED81130`) plus `IODelay(2000)` before reading SMU `gArgReg`.
      - Transitions only the known FA507XV Phoenix IPU (`1022:1502`), USB4 NHI (`1022:1668`), ACP (`1022:15e2`), CCP (`1022:15c7`), and HDMI audio (`1002:1640`) functions to `D3hot` when driverless. Unknown PCI devices are left alone; on wake each transitioned function returns through `D0`, waits the required 10 ms, then restores its original `D1`/`D2` state if applicable.
@@ -130,6 +134,12 @@ sudo ./scripts/install-to-ocesp.sh --stage ssdt --dist ./dist
 | `amds0ix_apc3=0` | `1` | Disable AMD C3/CC6 parking of offline AP cores during S0ix sleep |
 | `amds0ix_d3unbound=0` | `1` | Disable `D3hot` power transition of driverless PCIe endpoints (`IPU`, `USB4`, `ACP`) during sleep |
 | `amds0ix_trace=0x88` | off (`0`) | Opt-in extended CMOS (`0x80..0xFF`) stage markers (`0xA0..0xAF`) across resets |
+| `amds0ix_pmreg=0` | `1` | Disable `pmKextRegister(102)` fast AP resume and fall back to Lilu `_pmCPUHalt` hook |
+| `amds0ix_kbdbl=0` | `1` | Disable `ATKD` (`0x00050021`) keyboard backlight suspend/restore |
+| `amds0ix_ec_drain=0` | `1` | Disable draining pending EC `0x66` `SCI_EVT` queries before BSP halt |
+| `amds0ix_pc6=0` | `1` | Disable asserting AMD MSR `0xC0010292` bit 32 (`PC6En`) before C3/CC6 halt |
+| `amds0ix_hpet_fix=0` | `1` | Disable clearing stopped HPET comparator standing matches (`0xFED00000`) |
+| `amds0ix_d3igpu=1` | `0` | Opt-in transition of driverless Radeon 780M (`1002:15bf`) to `D3hot` during sleep |
 | `amds0ix_nolps0=1` | `0` | Skip `\_SB_.PEP_` LPS0 `_DSM` calls |
 | `amds0ix_nopmc=1` | `0` | Skip AMD PMC mailbox calls |
 | `xhcinudge=0` | `1` | Disable `XhciNudge.kext` timer (`xhcinudge=<ms>` sets interval) |

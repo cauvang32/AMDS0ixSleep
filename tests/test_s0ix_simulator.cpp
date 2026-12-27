@@ -29,13 +29,19 @@ struct PhoenixHwSim {
     SmuMetricsTable smuDram = {};
     SmuMetricsTable nextRun = {};
 
-    // ACPI FADT + PM1 + GPE0 + AMDI0030 GPIO Pin 0 + 24-bit PM Timer
+    // ACPI FADT + PM1 + GPE0 + AMDI0030 GPIO Pin 0/54/Master + EC + 24-bit PM Timer
     uint16_t pm1Sts         = 0;
     uint16_t pm1En          = kPm1RtcEn;   // RTC alarm originally enabled by macOS
     uint32_t gpe0Sts        = 0;
     uint32_t gpe0En         = (1U << 4);   // EC0 / LID0 GPE 0x4
-    uint32_t gpioPin0       = 0x00040100U; // AMDI0030 Pin 0 (PWRB)
+    uint32_t gpioPin0       = 0x00040100U; // AMDI0030 Pin 0 (PWRB + LID0)
+    uint32_t gpioPin54      = 0x00000000U; // AMDI0030 Pin 54 (MP2C + PWRB)
+    uint32_t gpioMaster     = 0x00000000U; // 0xFED815FC WAKE_INT_MASTER_REG
     uint32_t gpioWakeSts0   = 0;
+    uint32_t gpioWakeSts1   = 0;
+    uint32_t ecPendingSci   = 0;
+    uint32_t kbdBlDstsRaw   = 0x00010082U; // Brightness = 2
+    uint32_t kbdBlCurLevel  = 0x82U;
     uint32_t pmTmr          = 0;
     uint32_t lapicIrr[7]    = {};
 
@@ -43,6 +49,7 @@ struct PhoenixHwSim {
     uint32_t rtcFireAtIter     = 0;
     uint32_t ecWakeAtIter      = 0;
     uint32_t gpioWakeAtIter    = 0;
+    uint32_t gpio54WakeAtIter  = 0;
     uint32_t tmrFireAtIter     = 0;
     uint32_t irqStormUntilIter = 0;
 
@@ -97,6 +104,10 @@ struct PhoenixHwSim {
             gpioPin0 |= kAmdGpioWakeStsBit | kAmdGpioIntStsBit;
             gpioWakeSts0 |= 1U;
         }
+        if (gpio54WakeAtIter > 0 && iter == gpio54WakeAtIter) {
+            gpioPin54 |= kAmdGpioWakeStsBit | kAmdGpioIntStsBit;
+            gpioWakeSts1 |= (1U << (kAmdGpioPin54Idx - 32U));
+        }
         if (tmrFireAtIter > 0 && iter == tmrFireAtIter) {
             pm1Sts |= kPm1TmrSts;
         }
@@ -137,16 +148,39 @@ static SimSleepResult runSimulatedSleep(PhoenixHwSim &hw, const Config &cfg) {
     }
     hw.pm1En = newPm1En;
 
+    uint32_t ecDrained = 0;
+    uint32_t savedKbdRestore = 0;
+    bool kbdSuspended = false;
+    if (cfg.kbdBl) {
+        const KbdBacklightSuspendPlan plan = computeKbdBacklightSuspend(hw.kbdBlDstsRaw);
+        if (plan.shouldTurnOff) {
+            savedKbdRestore = plan.restoreLevel;
+            hw.kbdBlCurLevel = 0;
+            kbdSuspended = true;
+        }
+    }
+    if (cfg.ecDrain) {
+        while (hw.ecPendingSci > 0 && ecDrained < 8U) {
+            hw.ecPendingSci--;
+            ecDrained++;
+        }
+    }
+
     if (cfg.ecWake) {
         hw.gpe0En |= (1U << 4);
         hw.gpe0Sts = 0; // W1C residual GPE from LPS0 _DSM Entry
     }
 
-    AmdGpioPin0Update pin0Upd {};
+    AmdGpioPinUpdate pin0Upd {};
+    AmdGpioPinUpdate pin54Upd {};
     if (cfg.gpioWake) {
-        pin0Upd = computeAmdGpioPin0Wake(hw.gpioPin0);
+        pin0Upd = computeAmdGpioPinWake(hw.gpioPin0, kAmdGpioTrigEdgeHigh);
         if (pin0Upd.valid) {
             hw.gpioPin0 = pin0Upd.armVal & ~kAmdGpioStsMask;
+        }
+        pin54Upd = computeAmdGpioPinWake(hw.gpioPin54, kAmdGpioTrigEdgeLow);
+        if (pin54Upd.valid) {
+            hw.gpioPin54 = pin54Upd.armVal & ~kAmdGpioStsMask;
         }
     }
 
@@ -164,7 +198,9 @@ static SimSleepResult runSimulatedSleep(PhoenixHwSim &hw, const Config &cfg) {
     while (true) {
         const uint32_t irrDelta = computeIrrDelta(hw.lapicIrr, irrSnap);
         const uint32_t gpePending = hw.gpe0Sts & hw.gpe0En;
-        const uint32_t gpioPending = cfg.gpioWake ? detectAmdGpioPin0Wake(hw.gpioPin0, hw.gpioWakeSts0) : 0U;
+        const uint32_t gpioPending = cfg.gpioWake
+            ? detectAmdGpioWake(hw.gpioPin0, hw.gpioPin54, hw.gpioWakeSts0, hw.gpioWakeSts1)
+            : 0U;
         res.wake = evaluateWakeStatus(hw.pm1Sts, gpePending, irrDelta,
                                       cfg.rtcWake, cfg.strictWake, gpioPending, cfg.tmrWake);
         if (res.wake.shouldWake) {
@@ -197,8 +233,24 @@ static SimSleepResult runSimulatedSleep(PhoenixHwSim &hw, const Config &cfg) {
     res.spinAbort = esc.abortedSpin;
     res.finalMode = esc.mode;
 
-    if (cfg.gpioWake && pin0Upd.valid) {
-        hw.gpioPin0 = pin0Upd.restoreVal;
+    if (cfg.gpioWake) {
+        if (pin0Upd.valid) {
+            // Simulate hardware W1C clearing of bits [29:28]
+            hw.gpioPin0 = pin0Upd.restoreW1cVal & ~kAmdGpioStsMask;
+        }
+        if (pin54Upd.valid) {
+            hw.gpioPin54 = pin54Upd.restoreW1cVal & ~kAmdGpioStsMask;
+        }
+        if (pin0Upd.valid || pin54Upd.valid) {
+            hw.gpioMaster |= kAmdGpioMasterEoiBit;
+        }
+    }
+    if (kbdSuspended) {
+        hw.kbdBlCurLevel = savedKbdRestore;
+    }
+
+    if (!cfg.rtcWake) {
+        hw.pm1Sts &= static_cast<uint16_t>(~kPm1RtcSts);
     }
 
     if (res.wake.pm1Wake == 0) {
@@ -401,14 +453,17 @@ static void testDeterministicFuzz10000() {
         }
 
         (void)computeFchS0i3ResidencyUs(lo, hi & 0xFU, nextU32(), nextU32() & 0xFU);
-        (void)computeAmdGpioPin0Wake(lo);
-        (void)detectAmdGpioPin0Wake(lo, hi);
+        (void)computeAmdGpioPinWake(lo, kAmdGpioTrigEdgeHigh);
+        (void)detectAmdGpioWake(lo, hi, nextU32(), nextU32());
+        (void)selectLps0DsmRevision(lo, hi, (1U << kAmdFnEntry));
+        (void)computeKbdBacklightSuspend(lo);
         const uint16_t pmcsr = static_cast<uint16_t>(lo);
         const uint16_t d3Val = computeD3HotPmcsr(pmcsr);
         assert((d3Val & kPciPmcsrStateMask) == kPciPmcsrD3Hot);
         assert((d3Val & kPciPmcsrPmeEn) == 0U);
         (void)shouldPutUnboundPciInD3(hi & 0xFFFFFFU, static_cast<uint16_t>(lo),
-                                      static_cast<uint16_t>(hi >> 16), (i & 1U) != 0U, (i & 2U) != 0U);
+                                      static_cast<uint16_t>(hi >> 16), (i & 1U) != 0U, (i & 2U) != 0U,
+                                      (i & 4U) != 0U);
     }
     std::printf("PASS: testDeterministicFuzz10000\n");
 }
@@ -498,12 +553,13 @@ static void testFullLifecyclePlatformActionAndIoapicWake() {
     std::printf("PASS: testFullLifecyclePlatformActionAndIoapicWake\n");
 }
 
-static void testGpioPin0PowerButtonAndTmrWake() {
-    // 1) FA507XV PWRB wakes via AMDI0030 GPIO Pin 0 (no fixed PM1 power button, no GPE0)
+static void testGpioPin0Pin54WakeAndMasterEoi() {
+    // 1) FA507XV PWRB/LID0 wakes via AMDI0030 GPIO Pin 0 (no fixed PM1 power button)
     PhoenixHwSim hw;
     hw.init();
+    hw.ecPendingSci   = 3;  // Residual EC SCI_EVT before BSP halt
     hw.tmrFireAtIter  = 5;  // Stale PM1 timer rollover MUST be ignored when tmrWake=false
-    hw.gpioWakeAtIter = 22; // Power button pressed via GPIO Pin 0
+    hw.gpioWakeAtIter = 22; // Power button / Lid via GPIO Pin 0
 
     Config cfg;
     cfg.strictWake = true; // Even under strict physical wake mode
@@ -513,11 +569,23 @@ static void testGpioPin0PowerButtonAndTmrWake() {
     assert(res.wake.shouldWake);
     assert(!res.wake.tmrWake);
     assert(res.wake.pm1Wake == 0U && res.wake.gpeWake == 0U);
-    assert(res.wake.gpioWake == (kAmdGpioIntStsBit | kAmdGpioWakeStsBit | 1U));
-    assert(hw.gpioPin0 == 0x00040100U); // Original Pin 0 bits restored
+    assert((res.wake.gpioWake & kGpioWakeSrcPin0) != 0U);
+    assert((res.wake.gpioWake & kAmdGpioWakeStsBit) != 0U);
+    assert(hw.gpioPin0 == 0x00040100U); // Original Pin 0 bits restored with W1C status cleared
+    assert((hw.gpioMaster & kAmdGpioMasterEoiBit) != 0U);
+    assert(hw.ecPendingSci == 0U);      // EC SCI_EVT drained before halt
+    assert(hw.kbdBlCurLevel == 0x82U);  // Keyboard backlight restored on wake
     assert(res.pm1EnAfter == kPm1RtcEn); // TMR_EN stayed off
 
-    // 2) Opt-in amds0ix_tmr_wake=1 diagnostic auto-wake & clean PM1_EN/TMR_STS cleanup
+    // 2) Pin 54 (Edge/ActiveLow) wake + opt-in amds0ix_tmr_wake=1 test
+    PhoenixHwSim hw54;
+    hw54.init();
+    hw54.gpio54WakeAtIter = 9;
+    SimSleepResult res54 = runSimulatedSleep(hw54, cfg);
+    assert(res54.iters == 9U);
+    assert((res54.wake.gpioWake & kGpioWakeSrcPin54) != 0U);
+    assert(hw54.gpioPin54 == 0x00000000U);
+
     PhoenixHwSim hwTmr;
     hwTmr.init();
     hwTmr.tmrFireAtIter = 7;
@@ -531,7 +599,61 @@ static void testGpioPin0PowerButtonAndTmrWake() {
     assert((resTmr.pm1EnAfter & kPm1TmrEn) == 0U);
     assert((hwTmr.pm1Sts & kPm1TmrSts) == 0U);
 
-    std::printf("PASS: testGpioPin0PowerButtonAndTmrWake\n");
+    std::printf("PASS: testGpioPin0Pin54WakeAndMasterEoi\n");
+}
+
+static void testPmKextRegister16CpuFastWake() {
+    // Model 15 AP threads calling amdPmCPUHalt + BSP calling amdPmExitHalt (kWakeGo + IPI) across 50 sleep/wake cycles.
+    constexpr uint32_t kNumCpus = 16U;
+    std::atomic<uint32_t> flags[kNumCpus];
+    std::atomic<uint32_t> states[kNumCpus];
+    std::atomic<uint32_t> ipis[kNumCpus];
+    for (uint32_t c = 0; c < kNumCpus; ++c) {
+        flags[c].store(kWakeRunning, std::memory_order_relaxed);
+        states[c].store(0U, std::memory_order_relaxed);
+        ipis[c].store(0U, std::memory_order_relaxed);
+    }
+
+    for (uint32_t cycle = 0; cycle < 50U; ++cycle) {
+        std::vector<std::thread> aps;
+        for (uint32_t ap = 1U; ap < kNumCpus; ++ap) {
+            aps.emplace_back([&, ap]() {
+                flags[ap].store(kWakeWaiting, std::memory_order_release);
+                states[ap].store(1U, std::memory_order_release); // LCPU_HALT
+                while (flags[ap].load(std::memory_order_acquire) != kWakeGo) {
+                    std::this_thread::yield();
+                }
+                flags[ap].store(kWakeRunning, std::memory_order_release);
+                states[ap].store(2U, std::memory_order_release); // LCPU_RUN
+            });
+        }
+
+        // Wait until all 15 APs are parked in LCPU_HALT + kWakeWaiting
+        for (uint32_t ap = 1U; ap < kNumCpus; ++ap) {
+            while (states[ap].load(std::memory_order_acquire) != 1U ||
+                   flags[ap].load(std::memory_order_acquire) != kWakeWaiting) {
+                std::this_thread::yield();
+            }
+        }
+
+        // Wake via amdPmExitHalt CAS + direct LAPIC IPI
+        for (uint32_t ap = 1U; ap < kNumCpus; ++ap) {
+            uint32_t exp = kWakeWaiting;
+            assert(flags[ap].compare_exchange_strong(exp, kWakeGo, std::memory_order_acq_rel));
+            ipis[ap].fetch_add(1U, std::memory_order_relaxed);
+        }
+
+        for (auto &t : aps) {
+            t.join();
+        }
+        for (uint32_t ap = 1U; ap < kNumCpus; ++ap) {
+            assert(flags[ap].load(std::memory_order_acquire) == kWakeRunning);
+            assert(states[ap].load(std::memory_order_acquire) == 2U);
+            assert(ipis[ap].load(std::memory_order_acquire) == cycle + 1U);
+        }
+    }
+
+    std::printf("PASS: testPmKextRegister16CpuFastWake (50 cycles x 15 APs)\n");
 }
 
 } // namespace
@@ -543,7 +665,8 @@ int main() {
     testMultiCpuAtomicBspGuardStress();
     testDeterministicFuzz10000();
     testFullLifecyclePlatformActionAndIoapicWake();
-    testGpioPin0PowerButtonAndTmrWake();
+    testGpioPin0Pin54WakeAndMasterEoi();
+    testPmKextRegister16CpuFastWake();
     std::printf("ALL S0IX SIMULATOR + 16-CPU + FUZZ TESTS PASSED\n");
     return 0;
 }
