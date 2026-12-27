@@ -47,6 +47,24 @@ static void testUuidWireOrder() {
     std::printf("PASS: testUuidWireOrder\n");
 }
 
+static void testLps0ExitSequence() {
+    constexpr Lps0DsmCall expected[] = {
+        { Lps0DsmVendor::Amd,       static_cast<uint8_t>(kAmdFnExit) },
+        { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnExit) },
+        { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnTurnOnDisplay) },
+        { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnMsExit) },
+        { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnDisplayOn) },
+        { Lps0DsmVendor::Amd,       static_cast<uint8_t>(kAmdFnDisplayOn) },
+    };
+    static_assert(sizeof(kLps0ExitSequence) / sizeof(kLps0ExitSequence[0]) ==
+                  sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        assert(kLps0ExitSequence[i].vendor == expected[i].vendor);
+        assert(kLps0ExitSequence[i].function == expected[i].function);
+    }
+    std::printf("PASS: testLps0ExitSequence\n");
+}
+
 static void testComputePmcMmioPhysAndDramPhys() {
     assert(computePmcMmioPhys(0xFED00001U, 0x00000000U) == 0xFED10000ULL);
     assert(computePmcMmioPhys(0x80000000U, 0x00010004U) == 0x000480010000ULL);
@@ -316,6 +334,7 @@ static void testUnboundPciD3FilterAndPmcsr() {
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
+    testLps0ExitSequence();
     testComputePmcMmioPhysAndDramPhys();
     testRemapAcpiSleepState();
     testIrrDeltaAndBagSafeWakeEval();

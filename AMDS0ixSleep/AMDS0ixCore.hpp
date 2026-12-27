@@ -157,6 +157,25 @@ enum AmdLps0Fn : uint32_t {
     kAmdFnDisplayOn  = 5,
 };
 
+enum class Lps0DsmVendor : uint8_t {
+    Amd,
+    Microsoft,
+};
+
+struct Lps0DsmCall {
+    Lps0DsmVendor vendor;
+    uint8_t function;
+};
+
+inline constexpr Lps0DsmCall kLps0ExitSequence[] = {
+    { Lps0DsmVendor::Amd,       static_cast<uint8_t>(kAmdFnExit) },
+    { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnExit) },
+    { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnTurnOnDisplay) },
+    { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnMsExit) },
+    { Lps0DsmVendor::Microsoft, static_cast<uint8_t>(kMsftFnDisplayOn) },
+    { Lps0DsmVendor::Amd,       static_cast<uint8_t>(kAmdFnDisplayOn) },
+};
+
 // -----------------------------------------------------------------------------
 // ACPICA ACPI_TABLE_FADT & AMD SMU Metrics Table Layouts
 // -----------------------------------------------------------------------------

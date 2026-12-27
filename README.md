@@ -44,6 +44,10 @@ Download the `x86_64` compiled artifact (`FA507XV-AMDS0ixSleep-x86_64`) from the
 gh run download --repo cauvang32/AMDS0ixSleep -n FA507XV-AMDS0ixSleep-x86_64 -D ./dist
 ```
 
+The pull-request workflow builds both kexts on an Intel macOS runner and runs the Mach-O checks and host-side sleep/wake simulations. GitHub-hosted CI cannot suspend or resume the FA507XV itself; a passing CI run does **not** establish reliable hardware sleep, wake-source behavior, thermal safety, or S0i3 residency. Use the hardware checklist below before relying on sleep.
+
+The Linux comparison references are upstream [`drivers/acpi/x86/s2idle.c`](https://github.com/torvalds/linux/blob/master/drivers/acpi/x86/s2idle.c), [`drivers/platform/x86/amd/pmc/pmc.c`](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/amd/pmc/pmc.c), and [AMD Zen debugging guidance](https://docs.kernel.org/arch/x86/amd-debugging.html).
+
 To build manually on macOS (Xcode CLT + `MacKernelSDK`, no 1 GB KDK needed):
 ```bash
 cd XhciNudge && chmod +x build.sh && ./build.sh

@@ -896,36 +896,18 @@ static void lps0Exit(bool withTrace) {
         return;
     }
 
-    // Exact reverse matching Linux s2idle.c: EXIT -> TURN_ON_DISPLAY(9) -> MS_EXIT -> AMD_EXIT -> SCREEN_ON
-    if ((gMsftMask & (1U << kMsftFnExit)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidMsftLps0, gMsftRev, kMsftFnExit)) {
-            gLps0ExitOkMask |= (1U << kMsftFnExit);
+    // Keep the AMD exit before the Microsoft exit/display sequence, as in Linux s2idle.c.
+    for (const Lps0DsmCall &call : kLps0ExitSequence) {
+        const bool isAmd = (call.vendor == Lps0DsmVendor::Amd);
+        const uint32_t functionMask = isAmd ? gAmdMask : gMsftMask;
+        if ((functionMask & (1U << call.function)) == 0U) {
+            continue;
         }
-    }
-    if ((gMsftMask & (1U << kMsftFnTurnOnDisplay)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidMsftLps0, gMsftRev, kMsftFnTurnOnDisplay)) {
-            gLps0ExitOkMask |= (1U << kMsftFnTurnOnDisplay);
-        }
-    }
-    if ((gMsftMask & (1U << kMsftFnMsExit)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidMsftLps0, gMsftRev, kMsftFnMsExit)) {
-            gLps0ExitOkMask |= (1U << kMsftFnMsExit);
-        }
-    }
-    if ((gAmdMask & (1U << kAmdFnExit)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidAmdLps0, 0, kAmdFnExit)) {
-            gLps0ExitOkMask |= (1U << (16U + kAmdFnExit));
-        }
-    }
-
-    if ((gMsftMask & (1U << kMsftFnDisplayOn)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidMsftLps0, gMsftRev, kMsftFnDisplayOn)) {
-            gLps0ExitOkMask |= (1U << kMsftFnDisplayOn);
-        }
-    }
-    if ((gAmdMask & (1U << kAmdFnDisplayOn)) != 0U) {
-        if (evalDsmFn(gPepDev, kUuidAmdLps0, 0, kAmdFnDisplayOn)) {
-            gLps0ExitOkMask |= (1U << (16U + kAmdFnDisplayOn));
+        const uint8_t *uuid = isAmd ? kUuidAmdLps0 : kUuidMsftLps0;
+        const uint32_t revision = isAmd ? 0U : gMsftRev;
+        if (evalDsmFn(gPepDev, uuid, revision, call.function)) {
+            const uint32_t successBit = isAmd ? 16U + call.function : call.function;
+            gLps0ExitOkMask |= (1U << successBit);
         }
     }
     if (withTrace) {
