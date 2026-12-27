@@ -151,6 +151,16 @@ if [[ "${STAGE}" == "full" ]]; then
     cp -f --no-preserve=all "${SSDT_ALIB}" "${OC_DIR}/ACPI/SSDT-ALIBFix.aml"
     rm -rf "${OC_DIR}/Kexts/XhciNudge.kext"
     copy_tree_fat_safe "${XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
+else
+    OC_XHCI_BIN="${OC_DIR}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge"
+    PRISTINE_XHCI_KEXT="${PRISTINE_DIR}/Kexts/XhciNudge.kext"
+    if [[ -f "${OC_XHCI_BIN}" ]] && ! grep -qa '_kmod_info' "${OC_XHCI_BIN}" && \
+       [[ -f "${PRISTINE_XHCI_KEXT}/Contents/MacOS/XhciNudge" ]] && \
+       grep -qa '_kmod_info' "${PRISTINE_XHCI_KEXT}/Contents/MacOS/XhciNudge"; then
+        echo "Note: healing broken leftover XhciNudge.kext (missing _kmod_info) from ${PRISTINE_XHCI_KEXT}."
+        rm -rf "${OC_DIR}/Kexts/XhciNudge.kext"
+        copy_tree_fat_safe "${PRISTINE_XHCI_KEXT}" "${OC_DIR}/Kexts/XhciNudge.kext"
+    fi
 fi
 
 # 3. Update config.plist idempotently via plistlib

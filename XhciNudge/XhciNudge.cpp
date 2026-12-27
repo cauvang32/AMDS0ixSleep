@@ -413,7 +413,7 @@ bool XhciNudge::start(IOService *provider) {
         IOLog("XhciNudge: warning - could not register sleep/wake notifier\n");
     }
 
-    IOLog("XhciNudge: 1.3.0 (sleep-aware + WillPowerOn rapid rescan) nudging XHCI controllers every %u ms (%s)\n",
+    IOLog("XhciNudge: 1.3.1 (sleep-aware + WillPowerOn rapid rescan) nudging XHCI controllers every %u ms (%s)\n",
           gIntervalMs, gX2apic ? "x2apic" : "xapic");
 
     thread_call_enter(gCall);

@@ -6,15 +6,15 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.3.0`)
+## Components & Features (`v1.3.1`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0`)**
    - Exposes `\_SB.LPS0 -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`) and lets XNU sleep without BIOS `_S3_`.
 2. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
-3. **`XhciNudge/` (`XhciNudge.kext` v1.3.0)**
+3. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-4. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.3.0 — Lilu Plugin)**
+4. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.3.1 — Lilu Plugin)**
    - **Sleep State Routing:** Remaps sleep types `1, 2, 3, 7` from `S3` to `S0` (`_acpi_idle_kernel`, 64-bit long mode without real-mode BIOS S3 FACS wake vector) while keeping S4/S5 shutdown untouched.
    - **EC Modern Standby Control:** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit callbacks around `sleepPlatform` so the ASUS EC enters standby and wakes LEDs/fans cleanly.
    - **SMU Hardware S0i3 Telemetry (ported from Linux `amd_pmc`):**

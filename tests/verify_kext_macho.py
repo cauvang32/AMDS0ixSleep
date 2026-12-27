@@ -179,6 +179,21 @@ def check_kext(kext_path: str, kind: str, lilu_exports: set):
         ]:
             assert req_imp in undefined, f"AMDS0ixSleep missing import {req_imp}"
 
+        assert "__realmain" in all_defined and "__antimain" in all_defined, (
+            "AMDS0ixSleep missing __realmain/__antimain pointers for libkmodc++"
+        )
+        rm_fo = va_to_fileoff(all_defined["__realmain"])
+        am_fo = va_to_fileoff(all_defined["__antimain"])
+        assert rm_fo is not None and am_fo is not None, "Invalid __realmain/__antimain VA"
+        rm_ptr = struct.unpack_from("<Q", data, rm_fo)[0]
+        am_ptr = struct.unpack_from("<Q", data, am_fo)[0]
+        assert rm_ptr == all_defined["_AMDS0ixSleep_kern_start"], (
+            f"AMDS0ixSleep *__realmain={rm_ptr:#x} != _AMDS0ixSleep_kern_start ({all_defined['_AMDS0ixSleep_kern_start']:#x})"
+        )
+        assert am_ptr == all_defined["_AMDS0ixSleep_kern_stop"], (
+            f"AMDS0ixSleep *__antimain={am_ptr:#x} != _AMDS0ixSleep_kern_stop ({all_defined['_AMDS0ixSleep_kern_stop']:#x})"
+        )
+
         if lilu_exports:
             lilu_imports = {
                 s for s in undefined
@@ -186,9 +201,12 @@ def check_kext(kext_path: str, kind: str, lilu_exports: set):
             }
             missing = sorted(s for s in lilu_imports if s not in lilu_exports)
             assert not missing, f"AMDS0ixSleep Lilu imports missing from Lilu.kext: {missing}"
-            print(f"OK: AMDS0ixSleep.kext verified against Lilu ({len(lilu_imports)}/{len(lilu_imports)} Lilu symbols matched, forbidden=0)")
+            print(
+                f"OK: AMDS0ixSleep.kext verified against Lilu ({len(lilu_imports)}/{len(lilu_imports)} Lilu symbols matched, "
+                f"realmain=_AMDS0ixSleep_kern_start, forbidden=0)"
+            )
         else:
-            print(f"OK: AMDS0ixSleep.kext verified (defined={len(defined)}, imports={len(undefined)}, forbidden=0)")
+            print(f"OK: AMDS0ixSleep.kext verified (defined={len(defined)}, imports={len(undefined)}, realmain=_AMDS0ixSleep_kern_start, forbidden=0)")
     else:
         raise ValueError(f"Unknown kext kind: {kind}")
 
