@@ -85,12 +85,10 @@ def build_s0ix() -> bytes:
 
 
 def build_fa507xv_wake() -> bytes:
-    osi_darwin = b"_OSI\x0dDarwin\x00"
     pkg = wrap_pkg(0x12, b"\x02\x0a\x04\x0a\x03")
     name_prw0 = b"\x08PRW0" + pkg
-    if_node = wrap_pkg(0xA0, osi_darwin + name_prw0)
-    scope_lid0 = wrap_pkg(0x10, b"\x5c\x2e_SB_LID0" + if_node)
-    scope_pwrb = wrap_pkg(0x10, b"\x5c\x2e_SB_PWRB" + if_node)
+    scope_lid0 = wrap_pkg(0x10, b"\x5c\x2e_SB_LID0" + name_prw0)
+    scope_pwrb = wrap_pkg(0x10, b"\x5c\x2e_SB_PWRB" + name_prw0)
     return build_ssdt(b"AMDS0X", b"FA507WAK", 1, 0x20260408, scope_lid0 + scope_pwrb)
 
 
@@ -147,47 +145,29 @@ def verify_aml(raw: bytes, expected_table: str) -> str:
     scope_name, p = read_name_path(raw, p)
     if expected_table == "WAKE":
         assert scope_name == "\\_SB_.LID0", f"Unexpected first WAKE scope: {scope_name}"
-        assert raw[p] == 0xA0, f"Expected IfOp 0xA0 in LID0 scope, got {raw[p]:#x}"
-        if_start = p + 1
-        if_len, p = read_pkg_length(raw, if_start)
-        osi_name, p = read_name_path(raw, p)
-        assert osi_name == "_OSI"
-        assert raw[p] == 0x0D
-        s_end = raw.index(b"\x00", p + 1)
-        assert raw[p + 1 : s_end] == b"Darwin"
-        p = s_end + 1
         assert raw[p : p + 5] == b"\x08PRW0"
         p += 5
         assert raw[p] == 0x12
         pkg_len, p = read_pkg_length(raw, p + 1)
         assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
         p += 5
-        assert p == if_start + if_len == scope_end
+        assert p == scope_end
         assert raw[p] == 0x10
         sc2_start = p + 1
         sc2_len, p = read_pkg_length(raw, sc2_start)
         assert sc2_start + sc2_len == len(raw)
         sc2_name, p = read_name_path(raw, p)
         assert sc2_name == "\\_SB_.PWRB", f"Unexpected second WAKE scope: {sc2_name}"
-        assert raw[p] == 0xA0
-        if2_start = p + 1
-        if2_len, p = read_pkg_length(raw, if2_start)
-        osi2_name, p = read_name_path(raw, p)
-        assert osi2_name == "_OSI"
-        assert raw[p] == 0x0D
-        s2_end = raw.index(b"\x00", p + 1)
-        assert raw[p + 1 : s2_end] == b"Darwin"
-        p = s2_end + 1
         assert raw[p : p + 5] == b"\x08PRW0"
         p += 5
         assert raw[p] == 0x12
         pkg2_len, p = read_pkg_length(raw, p + 1)
         assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
         p += 5
-        assert p == if2_start + if2_len == len(raw)
+        assert p == len(raw)
         return (
             f"SSDT FA507WAK (len={length}, csum=0x{csum:02x}): "
-            f"Scope(\\_SB_.LID0 & \\_SB_.PWRB) If(_OSI(Darwin))->Name(PRW0,{{0x04,0x03}})"
+            f"Scope(\\_SB_.LID0 & \\_SB_.PWRB) Name(PRW0,{{0x04,0x03}})"
         )
 
     assert scope_name == "\\_SB_", f"Unexpected scope: {scope_name}"
