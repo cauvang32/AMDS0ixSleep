@@ -11,7 +11,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
 2. **`ACPI/SSDT-FA507XV-Wake.aml` (`_PRW` + `PRW0` Wake GPE)**
-   - Adds `_PRW = Package (2) { 0x04, 0x03 }` and `PRW0 = Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatformExpert::initDevicePowerManagement` passes its `_PRW` gate, publishes `acpi-wake-gpe` + `acpi-wake-s0-gpe`, and arms EC `GPE 0x04` during S0ix sleep.
+   - Exposes Darwin-only `_PRW` and `PRW0` methods returning `Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatformExpert::initDevicePowerManagement` passes its `_PRW` gate, publishes `acpi-wake-gpe` + `acpi-wake-s0-gpe`, and arms EC `GPE 0x04` during S0ix sleep. For other OSes, the first package element is an empty nested package; Linux's ACPI parser rejects it as a GPE descriptor and does not register GPE `0x04`. This is checked against upstream Linux `drivers/acpi/scan.c`, which requires a valid integer or device/GPE reference in that element.
 3. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
