@@ -16,6 +16,13 @@ constexpr uint16_t kDevPhoenixRoot       = 0x14E8U; // Ryzen 7040HS / 7940H
 constexpr uint16_t kDevRembrandtRoot     = 0x14B5U; // Ryzen 6000
 constexpr uint16_t kDevStrixRoot         = 0x1507U; // Ryzen AI 300
 
+constexpr uint16_t kDevPhoenixIpu        = 0x1502U;
+constexpr uint16_t kDevPhoenixUsb4Nhi    = 0x1668U;
+constexpr uint16_t kDevPhoenixAcp        = 0x15E2U;
+constexpr uint16_t kDevPhoenixCcp        = 0x15C7U;
+constexpr uint16_t kVendorAMDGraphics    = 0x1002U;
+constexpr uint16_t kDevPhoenixHdmiAudio  = 0x1640U;
+
 constexpr uint8_t  kPciSmnIndexReg       = 0x60U;
 constexpr uint8_t  kPciSmnDataReg        = 0x64U;
 
@@ -46,7 +53,28 @@ constexpr uint32_t kPhoenixMsgReg        = 0x538U;
 constexpr uint32_t kPhoenixRespReg       = 0x980U;
 constexpr uint32_t kPhoenixArgReg        = 0x9BCU;
 constexpr uint32_t kPhoenixIdlemaskReg   = 0x0D14U; // 0x14e8 / 0x14b5
+constexpr uint32_t kStrixMsgReg          = 0x938U; // 1Ah M20H/M60H
 constexpr uint32_t kStrixIdlemaskReg     = 0x0F14U; // 0x1507
+
+inline bool isSupportedPmcRootDevice(uint16_t deviceId) {
+    return deviceId == kDevPhoenixRoot ||
+           deviceId == kDevRembrandtRoot ||
+           deviceId == kDevStrixRoot;
+}
+
+inline uint32_t pmcMessageRegisterForDevice(uint16_t deviceId) {
+    return deviceId == kDevStrixRoot ? kStrixMsgReg : kPhoenixMsgReg;
+}
+
+inline bool areS0ixPrerequisitesReady(bool cpuReady, bool wakeSourcesReady,
+                                      bool pmHaltHookReady, bool acpiHooksReady,
+                                      bool apParkingRequired, bool apHaltStateReady,
+                                      bool noPmc, bool pmcMapped,
+                                      bool noLps0, bool pepFound) {
+    return cpuReady && wakeSourcesReady && pmHaltHookReady && acpiHooksReady &&
+           (!apParkingRequired || apHaltStateReady) &&
+           (noPmc || pmcMapped) && (noLps0 || pepFound);
+}
 
 // SMU Mailbox Command IDs (verified from Linux amd-pmc.ko)
 constexpr uint32_t kSmuMsgGetSmuVersion      = 0x02U;
@@ -359,14 +387,29 @@ inline bool shouldPutUnboundPciInD3(uint32_t classCode24,
     if (hasClient || !hasPmCap || vendorId == 0x0000U || vendorId == 0xFFFFU) {
         return false;
     }
+    const bool knownAmdDevice =
+        vendorId == kVendorAMD &&
+        (deviceId == kDevPhoenixIpu ||
+         deviceId == kDevPhoenixUsb4Nhi ||
+         deviceId == kDevPhoenixAcp ||
+         deviceId == kDevPhoenixCcp);
+    const bool knownAmdGraphicsAudio =
+        vendorId == kVendorAMDGraphics && deviceId == kDevPhoenixHdmiAudio;
+    if (!knownAmdDevice && !knownAmdGraphicsAudio) {
+        return false;
+    }
     const uint8_t baseClass = static_cast<uint8_t>((classCode24 >> 16) & 0xFFU);
     if (baseClass == 0x03U || baseClass == 0x05U || baseClass == 0x06U || baseClass == 0x08U) {
         return false;
     }
-    if (vendorId == kVendorAMD && (deviceId == 0x14EAU || deviceId == 0x14ECU)) {
-        return false;
-    }
     return true;
+}
+
+/// Replace the PMCSR power state without replaying its write-one-to-clear PME_Status bit.
+inline uint16_t computePmcsrForState(uint16_t origPmcsr, uint16_t state) {
+    return static_cast<uint16_t>(
+        (origPmcsr & ~(kPciPmcsrStateMask | kPciPmcsrPmeSts)) |
+        (state & kPciPmcsrStateMask));
 }
 
 /// Compute PMCSR value to enter D3hot with PME disabled and stale PME_Status W1C cleared.
@@ -377,7 +420,7 @@ inline uint16_t computeD3HotPmcsr(uint16_t origPmcsr) {
 
 /// Compute PMCSR value to restore original power state/PME_En without triggering W1C PME_Status.
 inline uint16_t computeRestorePmcsr(uint16_t origPmcsr) {
-    return static_cast<uint16_t>(origPmcsr & ~kPciPmcsrPmeSts);
+    return computePmcsrForState(origPmcsr, origPmcsr);
 }
 
 /// Remap AppleACPIPlatformExpert sleep types 1, 2, 3, 7 from S3 (3) -> S0 (0)

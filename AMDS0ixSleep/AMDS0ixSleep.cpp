@@ -535,6 +535,11 @@ static bool initPmcMailbox() {
         }
 
         const uint16_t devId = pci->configRead16(kIOPCIConfigDeviceID);
+        if (!isSupportedPmcRootDevice(devId)) {
+            SYSLOG("amds0ix", "unsupported AMD PMC root device 1022:%04x; refusing PMC register mapping",
+                   devId);
+            continue;
+        }
         const uint32_t lo = smnRead32(pci, kSmnPmcBaseLo);
         const uint32_t hi = smnRead32(pci, kSmnPmcBaseHi);
         const uint64_t mmioPhys = computePmcMmioPhys(lo, hi);
@@ -558,13 +563,13 @@ static bool initPmcMailbox() {
         }
         gPmcVa = reinterpret_cast<volatile uint8_t *>(gPmcMap->getVirtualAddress());
 
-        gMsgReg      = kPhoenixMsgReg;
+        gMsgReg      = pmcMessageRegisterForDevice(devId);
         gRespReg     = kPhoenixRespReg;
         gArgReg      = kPhoenixArgReg;
         gIdlemaskReg = (devId == kDevStrixRoot) ? kStrixIdlemaskReg : kPhoenixIdlemaskReg;
 
-        SYSLOG("amds0ix", "mapped AMD PMC (pci=1022:%04x phys=0x%llx idlemask=0x%x)",
-               devId, mmioPhys, gIdlemaskReg);
+        SYSLOG("amds0ix", "mapped AMD PMC (pci=1022:%04x phys=0x%llx msg=0x%x idlemask=0x%x)",
+               devId, mmioPhys, gMsgReg, gIdlemaskReg);
         initSmuLoggingOnce();
         ok = true;
         break;
@@ -710,12 +715,25 @@ static bool initHardwareStep() {
         }
     }
 
-    __atomic_store_n(&gHwReady, 2, __ATOMIC_RELEASE);
+    const bool pm1WakeReady =
+        gFadt != nullptr &&
+        gFadt->pm1aEventBlock != 0U &&
+        gFadt->pm1aEventBlock < 0x10000U &&
+        gFadt->pm1EventLength >= 4U;
+    const bool ecWakeReady =
+        !gCfg.ecWake ||
+        (gFadt != nullptr &&
+         gFadt->gpe0Block != 0U &&
+         gFadt->gpe0Block < 0x10000U &&
+         gFadt->gpe0BlockLength >= 2U);
+    const bool wakeSourcesReady = gIoapicVa != nullptr && pm1WakeReady && ecWakeReady;
+    const bool prerequisitesReady = areS0ixPrerequisitesReady(
+        gCpuInitDone, wakeSourcesReady, gPmHaltRouted, gAcpiRouted,
+        gCfg.apC3, gCpuHaltStateOff != 0U,
+        gCfg.noPmc, gPmcVa != nullptr, gCfg.noLps0, gPepDev != nullptr);
+    __atomic_store_n(&gHwReady, static_cast<uint8_t>(prerequisitesReady ? 2U : 1U), __ATOMIC_RELEASE);
     const bool telOk = publishBootTelemetry();
-    const bool complete = gCpuInitDone &&
-                          (gCfg.noPmc || gPmcVa != nullptr) &&
-                          (gCfg.noLps0 || gPepDev != nullptr) &&
-                          telOk;
+    const bool complete = prerequisitesReady && telOk;
 
     if (complete || gInitAttempts == 0U) {
         SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d apC3=%d haltOff=0x%x ioapic=%d fch=%d pmc=%d metrics=%d pep=%s actions=%d d3Unbound=%d rtcWake=%d strictWake=%d gpioWake=%d",
@@ -756,15 +774,17 @@ static void restoreUnboundPciD3() {
     if (gD3SavedCount == 0U) {
         return;
     }
-    bool waited = false;
     for (uint32_t i = 0; i < gD3SavedCount; ++i) {
         SavedD3Pci &e = gD3Saved[i];
         if (e.dev != nullptr) {
-            if ((e.origPmcsr & kPciPmcsrStateMask) != kPciPmcsrD3Hot) {
+            const uint16_t origState = e.origPmcsr & kPciPmcsrStateMask;
+            if (origState == kPciPmcsrD3Hot) {
                 e.dev->configWrite16(e.pmCap + 4U, computeRestorePmcsr(e.origPmcsr));
-                if (!waited) {
-                    IODelay(10000); // PCIe PM 10 ms D3hot -> D0 recovery delay
-                    waited = true;
+            } else {
+                e.dev->configWrite16(e.pmCap + 4U, computePmcsrForState(e.origPmcsr, 0U));
+                IODelay(10000); // Mandatory per-device D3hot -> D0 recovery delay
+                if (origState != 0U) {
+                    e.dev->configWrite16(e.pmCap + 4U, computeRestorePmcsr(e.origPmcsr));
                 }
             }
             e.dev->release();
@@ -1504,6 +1524,9 @@ static void hookPmCPUHalt(uint32_t reason) {
 
 static uint32_t hookGetSystemStateForSleepType(void *self, uint32_t sleepType) {
     const uint32_t state = FunctionCast(hookGetSystemStateForSleepType, orgGetSystemStateForSleepType)(self, sleepType);
+    if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) != 2U) {
+        return state;
+    }
     const uint32_t mapped = remapAcpiSleepState(sleepType, state);
     if (mapped != state && gCfg.debug) {
         SYSLOG("amds0ix", "getSystemStateForSleepType(%u): S%u -> S%u (s2idle)",
@@ -1512,7 +1535,7 @@ static uint32_t hookGetSystemStateForSleepType(void *self, uint32_t sleepType) {
     return mapped;
 }
 
-static void prepareHardwareForSleep() {
+static bool prepareHardwareForSleep() {
     __atomic_store_n(&gInitStopped, true, __ATOMIC_RELEASE);
     if (gInitCall != nullptr) {
         thread_call_cancel_wait(gInitCall);
@@ -1522,6 +1545,7 @@ static void prepareHardwareForSleep() {
         (!gCfg.noLps0 && gPepDev == nullptr)) {
         (void)initHardwareStep();
     }
+    return __atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 2U;
 }
 
 static bool isNonS0SystemSleepType() {
@@ -1545,7 +1569,12 @@ static void onPlatformSleepAction() {
         return;
     }
     recordTrace(kTraceSleepAction);
-    prepareHardwareForSleep();
+    if (!prepareHardwareForSleep()) {
+        __atomic_store_n(&gApC3ParkingArmed, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLps0EnteredInSleepAction, false, __ATOMIC_RELEASE);
+        SYSLOG("amds0ix", "platform resources incomplete; leaving firmware sleep path unchanged");
+        return;
+    }
 
     gLastSummary.valid = false;
     gHasLastMetrics    = false;
@@ -1577,7 +1606,19 @@ static void hookSleepPlatform(void *self) {
     const bool handledByAction = __atomic_load_n(&gLps0EnteredInSleepAction, __ATOMIC_ACQUIRE);
 
     if (!handledByAction) {
-        prepareHardwareForSleep();
+        if (!prepareHardwareForSleep()) {
+            SYSLOG("amds0ix", "platform resources incomplete; leaving firmware sleep path unchanged");
+            FunctionCast(hookSleepPlatform, orgSleepPlatform)(self);
+            return;
+        }
+    }
+    if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) != 2U) {
+        SYSLOG("amds0ix", "platform resources became unavailable; leaving firmware sleep path unchanged");
+        FunctionCast(hookSleepPlatform, orgSleepPlatform)(self);
+        return;
+    }
+
+    if (!handledByAction) {
         gLastSummary.valid = false;
         gHasLastMetrics    = false;
         gLps0ExitOkMask    = 0U;

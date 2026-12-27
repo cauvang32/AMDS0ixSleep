@@ -65,6 +65,26 @@ static void testLps0ExitSequence() {
     std::printf("PASS: testLps0ExitSequence\n");
 }
 
+static void testSupportedPmcAndS0ixPrerequisites() {
+    assert(isSupportedPmcRootDevice(kDevPhoenixRoot));
+    assert(isSupportedPmcRootDevice(kDevRembrandtRoot));
+    assert(isSupportedPmcRootDevice(kDevStrixRoot));
+    assert(!isSupportedPmcRootDevice(0x1453U));
+    assert(pmcMessageRegisterForDevice(kDevPhoenixRoot) == kPhoenixMsgReg);
+    assert(pmcMessageRegisterForDevice(kDevRembrandtRoot) == kPhoenixMsgReg);
+    assert(pmcMessageRegisterForDevice(kDevStrixRoot) == 0x938U);
+
+    assert(!areS0ixPrerequisitesReady(true, false, true, true, true, true, false, true, false, true));
+    assert(!areS0ixPrerequisitesReady(true, true, false, true, true, true, false, true, false, true));
+    assert(!areS0ixPrerequisitesReady(true, true, true, false, true, true, false, true, false, true));
+    assert(!areS0ixPrerequisitesReady(true, true, true, true, true, false, false, true, false, true));
+    assert(!areS0ixPrerequisitesReady(true, true, true, true, true, true, false, false, false, true));
+    assert(!areS0ixPrerequisitesReady(true, true, true, true, true, true, false, true, false, false));
+    assert(areS0ixPrerequisitesReady(true, true, true, true, true, true, false, true, false, true));
+    assert(areS0ixPrerequisitesReady(true, true, true, true, false, false, true, false, true, false));
+    std::printf("PASS: testSupportedPmcAndS0ixPrerequisites\n");
+}
+
 static void testComputePmcMmioPhysAndDramPhys() {
     assert(computePmcMmioPhys(0xFED00001U, 0x00000000U) == 0xFED10000ULL);
     assert(computePmcMmioPhys(0x80000000U, 0x00010004U) == 0x000480010000ULL);
@@ -304,14 +324,16 @@ static void testFchS0i3Residency() {
 }
 
 static void testUnboundPciD3FilterAndPmcsr() {
-    // Driverless FA507XV Phoenix devices that MUST enter D3hot:
-    assert(shouldPutUnboundPciInD3(0x118000U, 0x1022U, 0x1502U, false, true)); // 67:00.1 IPU
-    assert(shouldPutUnboundPciInD3(0x0C0340U, 0x1022U, 0x1668U, false, true)); // 68:00.5 USB4 NHI
-    assert(shouldPutUnboundPciInD3(0x048000U, 0x1022U, 0x15E2U, false, true)); // 66:00.5 ACP
-    assert(shouldPutUnboundPciInD3(0x108000U, 0x1022U, 0x15C7U, false, true)); // 66:00.2 CCP
-    assert(shouldPutUnboundPciInD3(0x040300U, 0x1002U, 0x1640U, false, true)); // 66:00.1 HDMI Audio
+    // Only the known FA507XV Phoenix functions are forced into D3hot.
+    assert(shouldPutUnboundPciInD3(0x118000U, kVendorAMD, kDevPhoenixIpu, false, true)); // 67:00.1 IPU
+    assert(shouldPutUnboundPciInD3(0x0C0340U, kVendorAMD, kDevPhoenixUsb4Nhi, false, true)); // 68:00.5 USB4 NHI
+    assert(shouldPutUnboundPciInD3(0x048000U, kVendorAMD, kDevPhoenixAcp, false, true)); // 66:00.5 ACP
+    assert(shouldPutUnboundPciInD3(0x108000U, kVendorAMD, kDevPhoenixCcp, false, true)); // 66:00.2 CCP
+    assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMDGraphics, kDevPhoenixHdmiAudio, false, true)); // HDMI Audio
 
     // Devices that MUST be skipped:
+    assert(!shouldPutUnboundPciInD3(0x118000U, kVendorAMD, 0x9999U, false, true)); // Unknown endpoint
+    assert(!shouldPutUnboundPciInD3(0x118000U, 0x10DEU, 0x9999U, false, true)); // Unrecognized vendor
     assert(!shouldPutUnboundPciInD3(0x030000U, 0x1002U, 0x15BFU, false, true)); // Display VGA (Phoenix)
     assert(!shouldPutUnboundPciInD3(0x030000U, 0x10DEU, 0x28E0U, false, true)); // NVIDIA RTX 4060
     assert(!shouldPutUnboundPciInD3(0x060400U, 0x1022U, 0x14EDU, false, true)); // PCIe GPP bridge
@@ -327,6 +349,10 @@ static void testUnboundPciD3FilterAndPmcsr() {
     assert(computeD3HotPmcsr(0x0108U) == 0x800BU); // Clears PME_En (0x100), sets D3hot (3), sets PME_Sts (0x8000)
     assert(computeRestorePmcsr(0x8100U) == 0x0100U); // Restores D0 + PME_En without writing W1C bit 15
     assert(computeRestorePmcsr(0x0008U) == 0x0008U);
+    assert(computePmcsrForState(0x8102U, 0U) == 0x0100U); // D3hot must return through D0
+    assert(computePmcsrForState(0x8102U, 1U) == 0x0101U); // D1 restored only after D0 recovery
+    assert(computePmcsrForState(0x8102U, 2U) == 0x0102U); // D2 restored only after D0 recovery
+    assert(computeRestorePmcsr(0x81FFU) == 0x01FFU); // Original D3hot/PME settings restored
     assert(kMsftFnTurnOnDisplay == 9U);
     std::printf("PASS: testUnboundPciD3FilterAndPmcsr\n");
 }
@@ -335,6 +361,7 @@ int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
     testLps0ExitSequence();
+    testSupportedPmcAndS0ixPrerequisites();
     testComputePmcMmioPhysAndDramPhys();
     testRemapAcpiSleepState();
     testIrrDeltaAndBagSafeWakeEval();
