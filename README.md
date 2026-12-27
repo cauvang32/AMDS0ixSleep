@@ -6,7 +6,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.4.2`)
+## Components & Features (`v1.5.0`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
@@ -16,8 +16,12 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.4.2 — Lilu Plugin)**
-   - **What's New in `v1.4.2`:** Reads the live BSP LAPIC ID directly inside `_pmCPUHalt(3)` instead of caching an arbitrary AP CPU's APIC ID at boot (fixes IOAPIC `SCI` + `GPIO IRQ 7` routing to dead APs), and dynamically resolves `_pmCPUHalt`'s `cpu_halt_state` offset so offline APs park in AMD C3/CC6 instead of C1 `HLT` during S0ix (`ApC3Parked` telemetry).
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.5.0 — Lilu Plugin)**
+   - **What's New in `v1.5.0` (Full Linux `s2idle`/`amd_pmc` Deep-Audit Parity):**
+     - Fixes Phoenix IP-block constraint decoding to upstream Linux `soc15_ip_blk` (22 IPs — reveals real `FA507XV` blockers such as `IPU`, `USB4_0`, `USB4_1`, `USB3_4`, `DF`, `VDD`) and adds direct **FCH SSC 48 MHz hardware S0i3 residency** readback (`FchS0i3ResidencyUs` at `0xFED81130`) plus `IODelay(2000)` before reading SMU `gArgReg`.
+     - Transitions **driverless PCIe endpoints to `D3hot`** (`D3UnboundCount` / `D3UnboundDevs`, opt-out `amds0ix_d3unbound=0`) — putting Phoenix IPU (`1022:1502`), USB4 NHI (`1022:1668`), ACP (`1022:15e2`), and unused audio/CCP into D3hot cleanly on sleep and restoring them on wake.
+     - Matches Linux `drivers/acpi/x86/s2idle.c` & `processor_idle.c`: dual-UUID (`AMD` + `MSFT`) LPS0 `_DSM` with `TurnOnDisplay` (`fn 9`), `wbinvd` before BSP C3 entry, and removal of Intel-only `pmTmr` stalls on AMD.
+   - **In `v1.4.2`:** Reads the live BSP LAPIC ID directly inside `_pmCPUHalt(3)` (fixes IOAPIC `SCI` + `GPIO IRQ 7` routing to dead APs), and dynamically resolves `_pmCPUHalt`'s `cpu_halt_state` offset so offline APs park in AMD C3/CC6 instead of C1 `HLT` (`ApC3Parked` telemetry).
    - **In `v1.4.1`:** Fixes `AppleACPIPlatformExpert::initDevicePowerManagement` skipping `PRW0` when `_PRW` is absent (declares both `_PRW` and `PRW0` on `\_SB.LID0` & `\_SB.PWRB`), and refreshes `AMDS0ixTelemetry` immediately in `AMDS0ixPlatformAction::start()`.
    - **Sleep State Routing:** Remaps sleep types `1, 2, 3, 7` from `S3` to `S0` (`_acpi_idle_kernel`, 64-bit long mode without real-mode BIOS S3 FACS wake vector) while keeping S4/S5 shutdown untouched.
    - **Deadlock-Free EC Modern Standby Control (`AMDS0ixPlatformAction`):** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit inside XNU's `IOPlatformSleepAction` / `IOPlatformWakeAction` (while all 16 CPUs are online and `AppleACPIEC` is alive) instead of inside `sleepPlatform()`, and publishes telemetry 500 ms post-wake.
@@ -105,6 +109,7 @@ sudo ./scripts/install-to-ocesp.sh --stage ssdt --dist ./dist
 | `amds0ix_ec_wake=0` | `1` | Disable `GPE 0x4` (`EC0`/Lid) wake (Power Button only) |
 | `amds0ix_gpio_wake=0` | `1` | Disable `IRQ 7` (`pinctrl_amd` GPIO) IOAPIC wake unmasking during halt |
 | `amds0ix_apc3=0` | `1` | Disable AMD C3/CC6 parking of offline AP cores during S0ix sleep |
+| `amds0ix_d3unbound=0` | `1` | Disable `D3hot` power transition of driverless PCIe endpoints (`IPU`, `USB4`, `ACP`) during sleep |
 | `amds0ix_trace=0x88` | off (`0`) | Opt-in extended CMOS (`0x80..0xFF`) stage markers (`0xA0..0xAC`) across resets |
 | `amds0ix_nolps0=1` | `0` | Skip `\_SB_.PEP_` LPS0 `_DSM` calls |
 | `amds0ix_nopmc=1` | `0` | Skip AMD PMC mailbox calls |

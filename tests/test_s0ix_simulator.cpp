@@ -19,7 +19,7 @@ struct PhoenixHwSim {
     uint32_t idlemaskReg    = kPhoenixIdlemaskReg;
     uint32_t idlemaskVal    = 0x00000800U; // Initial boot idlemask
     uint32_t smuVersion     = 0x004C4100U; // 76.65.0
-    uint32_t constraints    = 0x01FFFFFFU; // 25 Phoenix IP blocks
+    uint32_t constraints    = 0x001FE779U; // Exact FA507XV live ActiveConstraints bitmask
     uint32_t dramLo         = 0x40000000U;
     uint32_t dramHi         = 0x00000000U;
     uint32_t osHintActive   = 0U;
@@ -217,10 +217,11 @@ static void testStrictWakeAndMultiBlockerDiagnostics() {
     hw.lapicIrr[2]  = (1U << 5); // Vector 0x65 (USB/Wi-Fi spurious IRQ during sleep)
     hw.nextRun.s0i3LastEntryStatus          = 0;
     hw.nextRun.timeConditionNotMetLastUs[0]  = 12000; // DISPLAY
-    hw.nextRun.timeConditionNotMetLastUs[2]  = 3400;  // GFX
-    hw.nextRun.timeConditionNotMetLastUs[11] = 800;   // USB3_0
-    hw.nextRun.timeConditionNotMetLastUs[17] = 50;    // USB4_0
-    hw.nextRun.timeConditionNotMetLastUs[30] = 9999;  // Unconstrained bit (masked out by 0x01FFFFFF)
+    hw.nextRun.timeConditionNotMetLastUs[2]  = 3400;  // GFX (unconstrained in 0x001FE779 -> filtered)
+    hw.nextRun.timeConditionNotMetLastUs[9]  = 800;   // USB3_0
+    hw.nextRun.timeConditionNotMetLastUs[15] = 50;    // USB4_0
+    hw.nextRun.timeConditionNotMetLastUs[19] = 420;   // IPU
+    hw.nextRun.timeConditionNotMetLastUs[30] = 9999;  // Unconstrained bit (masked out by 0x001FE779)
 
     Config cfg;
     cfg.strictWake = true;
@@ -234,7 +235,7 @@ static void testStrictWakeAndMultiBlockerDiagnostics() {
     char fullBuf[256];
     uint32_t cnt = formatSmuBlockers(res.metrics, hw.constraints, fullBuf, sizeof(fullBuf));
     assert(cnt == 4U);
-    assert(std::strcmp(fullBuf, "DISPLAY:12000us GFX:3400us USB3_0:800us USB4_0:50us") == 0);
+    assert(std::strcmp(fullBuf, "DISPLAY:12000us USB3_0:800us USB4_0:50us IPU:420us") == 0);
 
     // Small buffer truncation must remain NUL-terminated and count all 4 blockers
     char tinyBuf[18];
@@ -361,6 +362,14 @@ static void testDeterministicFuzz10000() {
         if (cap > 0) {
             assert(std::strlen(buf) < cap);
         }
+
+        (void)computeFchS0i3ResidencyUs(lo, hi & 0xFU, nextU32(), nextU32() & 0xFU);
+        const uint16_t pmcsr = static_cast<uint16_t>(lo);
+        const uint16_t d3Val = computeD3HotPmcsr(pmcsr);
+        assert((d3Val & kPciPmcsrStateMask) == kPciPmcsrD3Hot);
+        assert((d3Val & kPciPmcsrPmeEn) == 0U);
+        (void)shouldPutUnboundPciInD3(hi & 0xFFFFFFU, static_cast<uint16_t>(lo),
+                                      static_cast<uint16_t>(hi >> 16), (i & 1U) != 0U, (i & 2U) != 0U);
     }
     std::printf("PASS: testDeterministicFuzz10000\n");
 }
@@ -390,9 +399,14 @@ static void testFullLifecyclePlatformActionAndIoapicWake() {
     uint32_t gpioLo = kIoapicRteMaskBit | (1U << 15) | (1U << 13) | 0x27U;
     uint32_t gpioHi = (0x06U << 24);
 
-    // Phase 1: IOPlatformSleepAction
+    // Phase 1: IOPlatformSleepAction (enterUnboundPciD3 + dual-UUID LPS0 _DSM)
     assert(secondaryCpusOnline == 15U && interruptsEnabled);
     pushTrace(kTraceSleepAction);
+    assert(shouldPutUnboundPciInD3(0x118000U, 0x1022U, 0x1502U, false, true)); // IPU
+    assert(shouldPutUnboundPciInD3(0x0C0340U, 0x1022U, 0x1668U, false, true)); // USB4 NHI
+    uint16_t ipuPmcsr = 0x0100U; // D0 + PME_En
+    const uint16_t ipuD3Pmcsr = computeD3HotPmcsr(ipuPmcsr);
+    assert((ipuD3Pmcsr & 0x8103U) == 0x8003U);
     lps0CallsInAction++;
     pushTrace(kTraceDsmDispOff);
     pushTrace(kTraceDsmEntered);
@@ -405,7 +419,7 @@ static void testFullLifecyclePlatformActionAndIoapicWake() {
         lps0CallsInSleepPlatform++;
     }
 
-    // Phase 3: _pmCPUHalt(3) with IF=0 and IOAPIC wake routing
+    // Phase 3: _pmCPUHalt(3) with IF=0 and IOAPIC wake routing + FCH 48 MHz residency
     interruptsEnabled = false;
     pushTrace(kTraceHaltEnter);
     const IoapicRteUpdate sciUpd = computeWakeIoapicRte(sciLo, sciHi, 0U);
@@ -420,16 +434,18 @@ static void testFullLifecyclePlatformActionAndIoapicWake() {
     Config cfg;
     SimSleepResult res = runSimulatedSleep(hw, cfg);
     assert(res.iters == 8U && res.wake.gpeWake == (1U << 4));
+    assert(computeFchS0i3ResidencyUs(1000U, 0U, 240001000ULL, 0U) == 5000000ULL);
     pushTrace(kTraceWakeLoopExit);
     pushTrace(kTraceSmuHintOff);
     pushTrace(kTraceSleepPlatformExit);
 
-    // Phase 4: Secondary CPUs online, interrupts enabled, IOPlatformWakeAction -> deferred publish
+    // Phase 4: Secondary CPUs online, interrupts enabled, IOPlatformWakeAction -> restore PCI + publish
     secondaryCpusOnline = 15U;
     interruptsEnabled = true;
     pushTrace(kTraceWakeAction);
     assert(lps0EnteredInSleepAction);
     pushTrace(kTraceDsmExited);
+    assert(computeRestorePmcsr(ipuPmcsr) == 0x0100U);
     lps0EnteredInSleepAction = false;
     // Defer publish: must not happen synchronously inside wake action
     assert(!publishedOnWakeAction);

@@ -26,6 +26,21 @@ constexpr uint64_t kSmnPmcAddrHiMask     = 0x0000FFFFULL;
 constexpr uint64_t kPmcMmioOffset        = 0x10000ULL;
 constexpr uint32_t kPmcMmioSize          = 0x1000U;
 
+// FCH SSC S0i3 Residency Registers (verified from Linux amd/pmc/pmc.h)
+constexpr uint64_t kFchSscPagePhys       = 0xFED81000ULL;
+constexpr uint32_t kFchSscMapSize        = 0x1000U;
+constexpr uint32_t kFchS0i3EntryTimeLo   = 0x0130U; // FCH_BASE_PHY_ADDR_LOW (0xFED81100) + 0x30
+constexpr uint32_t kFchS0i3EntryTimeHi   = 0x0134U;
+constexpr uint32_t kFchS0i3ExitTimeLo    = 0x0138U;
+constexpr uint32_t kFchS0i3ExitTimeHi    = 0x013CU;
+constexpr uint64_t kFchS0i3ClkMhz        = 48ULL;
+
+// PCI Power Management Control/Status (PMCSR) bits
+constexpr uint16_t kPciPmcsrStateMask    = 0x0003U;
+constexpr uint16_t kPciPmcsrD3Hot        = 0x0003U;
+constexpr uint16_t kPciPmcsrPmeEn        = 0x0100U;
+constexpr uint16_t kPciPmcsrPmeSts       = 0x8000U;
+
 // Phoenix (0x14e8) PMC Mailbox & Idlemask Registers (verified from Linux amd-pmc.ko)
 constexpr uint32_t kPhoenixMsgReg        = 0x538U;
 constexpr uint32_t kPhoenixRespReg       = 0x980U;
@@ -124,13 +139,14 @@ inline constexpr uint8_t kUuidAmdLps0[16] = {
 };
 
 enum MsftLps0Fn : uint32_t {
-    kMsftFnMask       = 0,
-    kMsftFnDisplayOff = 3,
-    kMsftFnDisplayOn  = 4,
-    kMsftFnEntry      = 5,
-    kMsftFnExit       = 6,
-    kMsftFnMsEntry    = 7,
-    kMsftFnMsExit     = 8,
+    kMsftFnMask          = 0,
+    kMsftFnDisplayOff    = 3,
+    kMsftFnDisplayOn     = 4,
+    kMsftFnEntry         = 5,
+    kMsftFnExit          = 6,
+    kMsftFnMsEntry       = 7,
+    kMsftFnMsExit        = 8,
+    kMsftFnTurnOnDisplay = 9,
 };
 
 enum AmdLps0Fn : uint32_t {
@@ -218,33 +234,30 @@ struct IpBlockInfo {
     uint32_t    bitMask;
 };
 
-// Phoenix / Family 19h Model 74h IP Block Map (matches Linux soc15_ip_blk_v2)
-inline constexpr IpBlockInfo kPhoenixIpBlocks[25] = {
-    { "DISPLAY",  (1U << 0)  },
-    { "CPU",      (1U << 1)  },
-    { "GFX",      (1U << 2)  },
-    { "VDD",      (1U << 3)  },
-    { "VDD_CCX",  (1U << 4)  },
-    { "ACP",      (1U << 5)  },
-    { "VCN_0",    (1U << 6)  },
-    { "VCN_1",    (1U << 7)  },
-    { "ISP",      (1U << 8)  },
-    { "NBIO",     (1U << 9)  },
-    { "DF",       (1U << 10) },
-    { "USB3_0",   (1U << 11) },
-    { "USB3_1",   (1U << 12) },
-    { "LAPIC",    (1U << 13) },
-    { "USB3_2",   (1U << 14) },
-    { "USB4_RT0", (1U << 15) },
-    { "USB4_RT1", (1U << 16) },
-    { "USB4_0",   (1U << 17) },
-    { "USB4_1",   (1U << 18) },
-    { "MPM",      (1U << 19) },
-    { "JPEG_0",   (1U << 20) },
-    { "JPEG_1",   (1U << 21) },
-    { "IPU",      (1U << 22) },
-    { "UMSCH",    (1U << 23) },
-    { "VPE",      (1U << 24) },
+// Phoenix / Family 19h Model 74h IP Block Map (matches Linux soc15_ip_blk, amd_ps_cpu_info)
+inline constexpr IpBlockInfo kPhoenixIpBlocks[22] = {
+    { "DISPLAY", (1U << 0)  },
+    { "CPU",     (1U << 1)  },
+    { "GFX",     (1U << 2)  },
+    { "VDD",     (1U << 3)  },
+    { "ACP",     (1U << 4)  },
+    { "VCN",     (1U << 5)  },
+    { "ISP",     (1U << 6)  },
+    { "NBIO",    (1U << 7)  },
+    { "DF",      (1U << 8)  },
+    { "USB3_0",  (1U << 9)  },
+    { "USB3_1",  (1U << 10) },
+    { "LAPIC",   (1U << 11) },
+    { "USB3_2",  (1U << 12) },
+    { "USB3_3",  (1U << 13) },
+    { "USB3_4",  (1U << 14) },
+    { "USB4_0",  (1U << 15) },
+    { "USB4_1",  (1U << 16) },
+    { "MPM",     (1U << 17) },
+    { "JPEG",    (1U << 18) },
+    { "IPU",     (1U << 19) },
+    { "UMSCH",   (1U << 20) },
+    { "VPE",     (1U << 21) },
 };
 
 enum class IdleMode : uint8_t {
@@ -261,6 +274,7 @@ struct Config {
     bool     ecWake     = true;  // GPE 0x4 (EC0/Lid) wake
     bool     gpioWake   = true;  // amds0ix_gpio_wake=0 disables IRQ 7 (pinctrl_amd) IOAPIC unmask
     bool     apC3       = true;  // amds0ix_apc3=0 disables AP C3/CC6 parking during sleep
+    bool     d3Unbound  = true;  // amds0ix_d3unbound=0 disables D3hot for driverless PCI endpoints
     bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
     bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE only)
     IdleMode mode       = IdleMode::C3;
@@ -298,6 +312,53 @@ inline uint64_t validateSmuDramPhys(uint32_t lo, uint32_t hi) {
         return 0ULL;
     }
     return addr;
+}
+
+/// Compute hardware S0i3 residency (microseconds) from FCH SSC 48 MHz entry/exit counters.
+inline uint64_t computeFchS0i3ResidencyUs(uint32_t entryLo, uint32_t entryHi,
+                                           uint32_t exitLo, uint32_t exitHi) {
+    if ((entryLo == 0xFFFFFFFFU && entryHi == 0xFFFFFFFFU) ||
+        (exitLo == 0xFFFFFFFFU && exitHi == 0xFFFFFFFFU)) {
+        return 0ULL;
+    }
+    const uint64_t entry = (static_cast<uint64_t>(entryHi) << 32) | static_cast<uint64_t>(entryLo);
+    const uint64_t exit  = (static_cast<uint64_t>(exitHi) << 32) | static_cast<uint64_t>(exitLo);
+    if (exit <= entry) {
+        return 0ULL;
+    }
+    return (exit - entry) / kFchS0i3ClkMhz;
+}
+
+/// Decide whether a driverless PCI endpoint should be transitioned to D3hot during S0ix.
+/// Excludes displays, memory controllers, bridges/root ports, system peripherals (IOMMU),
+/// and AMD Phoenix dummy/non-essential instrumentation functions.
+inline bool shouldPutUnboundPciInD3(uint32_t classCode24,
+                                    uint16_t vendorId,
+                                    uint16_t deviceId,
+                                    bool hasClient,
+                                    bool hasPmCap) {
+    if (hasClient || !hasPmCap || vendorId == 0x0000U || vendorId == 0xFFFFU) {
+        return false;
+    }
+    const uint8_t baseClass = static_cast<uint8_t>((classCode24 >> 16) & 0xFFU);
+    if (baseClass == 0x03U || baseClass == 0x05U || baseClass == 0x06U || baseClass == 0x08U) {
+        return false;
+    }
+    if (vendorId == kVendorAMD && (deviceId == 0x14EAU || deviceId == 0x14ECU)) {
+        return false;
+    }
+    return true;
+}
+
+/// Compute PMCSR value to enter D3hot with PME disabled and stale PME_Status W1C cleared.
+inline uint16_t computeD3HotPmcsr(uint16_t origPmcsr) {
+    return static_cast<uint16_t>(
+        (origPmcsr & ~(kPciPmcsrStateMask | kPciPmcsrPmeEn)) | kPciPmcsrD3Hot | kPciPmcsrPmeSts);
+}
+
+/// Compute PMCSR value to restore original power state/PME_En without triggering W1C PME_Status.
+inline uint16_t computeRestorePmcsr(uint16_t origPmcsr) {
+    return static_cast<uint16_t>(origPmcsr & ~kPciPmcsrPmeSts);
 }
 
 /// Remap AppleACPIPlatformExpert sleep types 1, 2, 3, 7 from S3 (3) -> S0 (0)

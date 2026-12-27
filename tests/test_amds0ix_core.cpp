@@ -113,6 +113,15 @@ static void testIrrDeltaAndBagSafeWakeEval() {
 }
 
 static void testFormatSmuBlockers() {
+    static_assert((sizeof(kPhoenixIpBlocks) / sizeof(kPhoenixIpBlocks[0])) == 22U,
+                  "Phoenix soc15_ip_blk must have 22 IP blocks");
+    assert(std::strcmp(kPhoenixIpBlocks[0].name, "DISPLAY") == 0);
+    assert(std::strcmp(kPhoenixIpBlocks[4].name, "ACP") == 0);
+    assert(std::strcmp(kPhoenixIpBlocks[9].name, "USB3_0") == 0);
+    assert(std::strcmp(kPhoenixIpBlocks[15].name, "USB4_0") == 0);
+    assert(std::strcmp(kPhoenixIpBlocks[19].name, "IPU") == 0);
+    assert(std::strcmp(kPhoenixIpBlocks[21].name, "VPE") == 0);
+
     SmuMetricsTable m {};
     char buf[128];
 
@@ -120,21 +129,22 @@ static void testFormatSmuBlockers() {
     assert(formatSmuBlockers(m, 0U, buf, sizeof(buf)) == 0U);
     assert(std::strcmp(buf, "") == 0);
 
-    // DISPLAY (bit 0), USB4_0 (bit 17), plus bit 27 (>24 fallback)
+    // DISPLAY (bit 0), USB4_0 (bit 15), IPU (bit 19), plus bit 27 (>21 fallback)
     m.timeConditionNotMetLastUs[0]  = 1250ULL;
     m.timeConditionNotMetLastUs[2]  = 9999ULL; // Not in activeConstraints -> filtered
-    m.timeConditionNotMetLastUs[17] = 45000ULL;
+    m.timeConditionNotMetLastUs[15] = 45000ULL;
+    m.timeConditionNotMetLastUs[19] = 320ULL;
     m.timeConditionNotMetLastUs[27] = 77ULL;
 
-    const uint32_t mask = (1U << 0) | (1U << 17) | (1U << 27);
+    const uint32_t mask = (1U << 0) | (1U << 15) | (1U << 19) | (1U << 27);
     const uint32_t cnt = formatSmuBlockers(m, mask, buf, sizeof(buf));
-    assert(cnt == 3U);
-    assert(std::strcmp(buf, "DISPLAY:1250us USB4_0:45000us IP27:77us") == 0);
+    assert(cnt == 4U);
+    assert(std::strcmp(buf, "DISPLAY:1250us USB4_0:45000us IPU:320us IP27:77us") == 0);
 
     // Tiny buffer safe truncation
     char tiny[12];
     const uint32_t cntTiny = formatSmuBlockers(m, mask, tiny, sizeof(tiny));
-    assert(cntTiny == 3U);
+    assert(cntTiny == 4U);
     assert(tiny[sizeof(tiny) - 1] == '\0');
     assert(std::strncmp(tiny, "DISPLAY:125", 11) == 0);
 
@@ -260,6 +270,49 @@ static void testExtractCpuHaltStateOffset() {
     std::printf("PASS: testExtractCpuHaltStateOffset\n");
 }
 
+static void testFchS0i3Residency() {
+    // 48 MHz clock: 48,000,000 ticks = 1,000,000 us
+    assert(computeFchS0i3ResidencyUs(1000U, 0U, 48001000U, 0U) == 1000000ULL);
+    // 64-bit high-word rollover (2^32 ticks = 4,294,967,296 ticks -> / 48 = 89,478,485 us)
+    assert(computeFchS0i3ResidencyUs(0xFFFFFF00U, 1U, 0x00000000U, 2U) == 5ULL);
+    assert(computeFchS0i3ResidencyUs(0U, 1U, 0U, 2U) == (0x100000000ULL / 48ULL));
+    // exit <= entry -> 0
+    assert(computeFchS0i3ResidencyUs(500U, 0U, 500U, 0U) == 0ULL);
+    assert(computeFchS0i3ResidencyUs(500U, 0U, 100U, 0U) == 0ULL);
+    // All-ones MMIO failure -> 0
+    assert(computeFchS0i3ResidencyUs(0xFFFFFFFFU, 0xFFFFFFFFU, 100U, 0U) == 0ULL);
+    assert(computeFchS0i3ResidencyUs(100U, 0U, 0xFFFFFFFFU, 0xFFFFFFFFU) == 0ULL);
+    std::printf("PASS: testFchS0i3Residency\n");
+}
+
+static void testUnboundPciD3FilterAndPmcsr() {
+    // Driverless FA507XV Phoenix devices that MUST enter D3hot:
+    assert(shouldPutUnboundPciInD3(0x118000U, 0x1022U, 0x1502U, false, true)); // 67:00.1 IPU
+    assert(shouldPutUnboundPciInD3(0x0C0340U, 0x1022U, 0x1668U, false, true)); // 68:00.5 USB4 NHI
+    assert(shouldPutUnboundPciInD3(0x048000U, 0x1022U, 0x15E2U, false, true)); // 66:00.5 ACP
+    assert(shouldPutUnboundPciInD3(0x108000U, 0x1022U, 0x15C7U, false, true)); // 66:00.2 CCP
+    assert(shouldPutUnboundPciInD3(0x040300U, 0x1002U, 0x1640U, false, true)); // 66:00.1 HDMI Audio
+
+    // Devices that MUST be skipped:
+    assert(!shouldPutUnboundPciInD3(0x030000U, 0x1002U, 0x15BFU, false, true)); // Display VGA (Phoenix)
+    assert(!shouldPutUnboundPciInD3(0x030000U, 0x10DEU, 0x28E0U, false, true)); // NVIDIA RTX 4060
+    assert(!shouldPutUnboundPciInD3(0x060400U, 0x1022U, 0x14EDU, false, true)); // PCIe GPP bridge
+    assert(!shouldPutUnboundPciInD3(0x080600U, 0x1022U, 0x14E9U, false, true)); // IOMMU
+    assert(!shouldPutUnboundPciInD3(0x050000U, 0x1022U, 0x14F0U, false, true)); // Memory
+    assert(!shouldPutUnboundPciInD3(0x130000U, 0x1022U, 0x14ECU, false, true)); // Phoenix Dummy Func
+    assert(!shouldPutUnboundPciInD3(0x060000U, 0x1022U, 0x14EAU, false, true)); // Phoenix Dummy Host
+    assert(!shouldPutUnboundPciInD3(0x0C0330U, 0x1022U, 0x15B9U, true, true));  // Bound XHC0 (hasClient=true)
+    assert(!shouldPutUnboundPciInD3(0x118000U, 0x1022U, 0x1502U, false, false));// Missing PM cap
+    assert(!shouldPutUnboundPciInD3(0x118000U, 0xFFFFU, 0xFFFFU, false, true)); // Unpopulated bus read
+
+    // PMCSR D3hot + W1C PME_Status & restore checks
+    assert(computeD3HotPmcsr(0x0108U) == 0x800BU); // Clears PME_En (0x100), sets D3hot (3), sets PME_Sts (0x8000)
+    assert(computeRestorePmcsr(0x8100U) == 0x0100U); // Restores D0 + PME_En without writing W1C bit 15
+    assert(computeRestorePmcsr(0x0008U) == 0x0008U);
+    assert(kMsftFnTurnOnDisplay == 9U);
+    std::printf("PASS: testUnboundPciD3FilterAndPmcsr\n");
+}
+
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
@@ -270,6 +323,8 @@ int main() {
     testIdleEscalation();
     testWakeIoapicRteAndCmosTrace();
     testExtractCpuHaltStateOffset();
+    testFchS0i3Residency();
+    testUnboundPciD3FilterAndPmcsr();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;
 }
