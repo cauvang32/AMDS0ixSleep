@@ -84,7 +84,7 @@ COMMON_FLAGS=(
     "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}"
     "${LILU_INC_FLAGS[@]}"
     -D__KERNEL__ -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE
-    -DPRODUCT_NAME=AMDS0ixSleep -DMODULE_VERSION=1.2.0
+    -DPRODUCT_NAME=AMDS0ixSleep -DMODULE_VERSION=1.2.1
 )
 
 echo "Building AMDS0ixSleep.kext (x86_64) using MacKernelSDK: ${MACKERNEL_DIR}"
@@ -95,7 +95,6 @@ xcrun clang \
     -target x86_64-apple-macos11.0 \
     -mkernel \
     -O2 \
-    -fapple-kext \
     -isysroot "${SDK_ROOT}" \
     -I"${MACKERNEL_DIR}/Headers" \
     "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}" \

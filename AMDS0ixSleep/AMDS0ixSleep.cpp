@@ -100,10 +100,16 @@ static inline void doMwait(uint32_t hintEax, uint32_t ecxExt) {
 
 static Config gCfg {};
 
-static volatile uint8_t gHwReady   = 0;
-static volatile bool    gInS0ix    = false;
-static volatile bool    gHaltArmed = false;
-static uint32_t         gSleepCount = 0;
+static volatile uint8_t gHwReady      = 0;
+static volatile uint8_t gInitBusy     = 0;
+static volatile bool    gInitStopped  = false;
+static bool             gCpuInitDone  = false;
+static uint32_t         gInitAttempts = 0;
+static bool             gPmHaltRouted = false;
+static bool             gAcpiRouted   = false;
+static volatile bool    gInS0ix       = false;
+static volatile bool    gHaltArmed    = false;
+static uint32_t         gSleepCount   = 0;
 
 // Cacheline-aligned scratch word for MONITOR/MWAIT
 alignas(64) static volatile uint32_t gMwaitLine = 0;
@@ -298,6 +304,44 @@ static bool evalDsmFn(IOACPIPlatformDevice *dev, const uint8_t uuid[16], uint32_
     return (ret == kIOReturnSuccess);
 }
 
+static bool propContainsStr(OSObject *obj, const char *needle) {
+    if (obj == nullptr || needle == nullptr || needle[0] == '\0') {
+        return false;
+    }
+    if (OSString *str = OSDynamicCast(OSString, obj)) {
+        const char *cstr = str->getCStringNoCopy();
+        return (cstr != nullptr && strstr(cstr, needle) != nullptr);
+    }
+    if (OSData *data = OSDynamicCast(OSData, obj)) {
+        const uint8_t *buf = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        const size_t len = data->getLength();
+        const size_t nlen = strlen(needle);
+        if (buf != nullptr && len >= nlen) {
+            for (size_t i = 0; i <= len - nlen; ++i) {
+                bool eq = true;
+                for (size_t j = 0; j < nlen; ++j) {
+                    if (buf[i + j] != static_cast<uint8_t>(needle[j])) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    return true;
+                }
+            }
+        }
+    }
+    if (OSArray *arr = OSDynamicCast(OSArray, obj)) {
+        const unsigned int count = arr->getCount();
+        for (unsigned int i = 0; i < count; ++i) {
+            if (propContainsStr(arr->getObject(i), needle)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static IOACPIPlatformDevice *findPepDevice() {
     OSDictionary *matching = IOService::serviceMatching("IOACPIPlatformDevice");
     if (matching == nullptr) {
@@ -309,6 +353,9 @@ static IOACPIPlatformDevice *findPepDevice() {
         return nullptr;
     }
 
+    static const char *const kPepIds[] = { "AMDI0009", "AMDI0005", "AMDI0007", "PNP0D80" };
+    static const char *const kProps[]  = { "_HID", "name", "compatible" };
+
     IOACPIPlatformDevice *found = nullptr;
     while (OSObject *obj = iter->getNextObject()) {
         IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, obj);
@@ -316,15 +363,25 @@ static IOACPIPlatformDevice *findPepDevice() {
             continue;
         }
         bool match = false;
-        if (OSString *hid = OSDynamicCast(OSString, acpi->getProperty("_HID"))) {
-            if (hid->isEqualTo("AMDI0009") || hid->isEqualTo("AMDI0005") ||
-                hid->isEqualTo("AMDI0007") || hid->isEqualTo("PNP0D80")) {
-                match = true;
+        for (const char *prop : kProps) {
+            OSObject *val = acpi->getProperty(prop);
+            if (val == nullptr) {
+                continue;
+            }
+            for (const char *id : kPepIds) {
+                if (propContainsStr(val, id)) {
+                    match = true;
+                    break;
+                }
+            }
+            if (match) {
+                break;
             }
         }
         if (!match) {
             const char *name = acpi->getName();
-            if (name != nullptr && (strcmp(name, "PEP") == 0 || strcmp(name, "PEP_") == 0)) {
+            if (name != nullptr &&
+                (strcmp(name, "PEP") == 0 || strcmp(name, "PEP_") == 0 || strcmp(name, "PEPD") == 0)) {
                 match = true;
             }
         }
@@ -454,54 +511,55 @@ static bool initPmcMailbox() {
     return ok;
 }
 
-static void publishBootTelemetry();
+static bool publishBootTelemetry();
 
-static void initHardwareOnce() {
-    uint8_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gHwReady, &expected, 1, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 1) {
-            IOSleep(1);
-        }
-        return;
+static bool initHardwareStep() {
+    uint8_t expectedBusy = 0;
+    while (!__atomic_compare_exchange_n(&gInitBusy, &expectedBusy, 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        expectedBusy = 0;
+        IOSleep(1);
     }
 
-    if (isAmdCpu()) {
-        const uint64_t cstateMsr = rdmsr64(kMsrAmdCStateAddr);
-        const uint16_t ioAddr = static_cast<uint16_t>(cstateMsr & 0xFFFFU);
-        if (ioAddr != 0) {
-            gCStateBase = ioAddr;
-        }
-        if (gCfg.overrideCStatePort != 0) {
-            gCStateBase = gCfg.overrideCStatePort;
+    if (!gCpuInitDone) {
+        if (isAmdCpu()) {
+            const uint64_t cstateMsr = rdmsr64(kMsrAmdCStateAddr);
+            const uint16_t ioAddr = static_cast<uint16_t>(cstateMsr & 0xFFFFU);
+            if (ioAddr != 0) {
+                gCStateBase = ioAddr;
+            }
+            if (gCfg.overrideCStatePort != 0) {
+                gCStateBase = gCfg.overrideCStatePort;
+            }
+
+            uint32_t a = 0, b = 0, c = 0, d = 0;
+            cpuid4(5, &a, &b, &c, &d);
+            gMwaitIbe = ((c & 0x2U) != 0);
         }
 
-        uint32_t a = 0, b = 0, c = 0, d = 0;
-        cpuid4(5, &a, &b, &c, &d);
-        gMwaitIbe = ((c & 0x2U) != 0);
-    }
-
-    const uint64_t apicBase = rdmsr64(kMsrApicBase);
-    gX2apic = ((apicBase & kApicBaseX2Apic) != 0);
-    if (!gX2apic) {
-        IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-            static_cast<IOPhysicalAddress>(kLapicPhysBase),
-            kLapicMapSize,
-            kIODirectionInOut);
-        if (desc != nullptr) {
-            gLapicMap = desc->map(kIOMapInhibitCache);
-            desc->release();
-            if (gLapicMap != nullptr) {
-                gLapicVa = reinterpret_cast<volatile uint8_t *>(gLapicMap->getVirtualAddress());
+        const uint64_t apicBase = rdmsr64(kMsrApicBase);
+        gX2apic = ((apicBase & kApicBaseX2Apic) != 0);
+        if (!gX2apic) {
+            IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+                static_cast<IOPhysicalAddress>(kLapicPhysBase),
+                kLapicMapSize,
+                kIODirectionInOut);
+            if (desc != nullptr) {
+                gLapicMap = desc->map(kIOMapInhibitCache);
+                desc->release();
+                if (gLapicMap != nullptr) {
+                    gLapicVa = reinterpret_cast<volatile uint8_t *>(gLapicMap->getVirtualAddress());
+                }
             }
         }
+        gCpuInitDone = true;
     }
 
-    if (!gCfg.noPmc) {
+    if (!gCfg.noPmc && gPmcVa == nullptr) {
         initPmcMailbox();
     }
 
-    if (!gCfg.noLps0) {
+    if (!gCfg.noLps0 && gPepDev == nullptr) {
         gPepDev = findPepDevice();
         if (gPepDev != nullptr) {
             gMsftMask = evalDsmMask(gPepDev, kUuidMsftLps0, 0);
@@ -515,22 +573,43 @@ static void initHardwareOnce() {
             gAmdMask = evalDsmMask(gPepDev, kUuidAmdLps0, 0);
             SYSLOG("amds0ix", "LPS0 PEP=%s msftMask(rev%u)=0x%x amdMask=0x%x",
                    gPepDev->getName(), gMsftRev, gMsftMask, gAmdMask);
-        } else {
-            SYSLOG("amds0ix", "LPS0 PEP device (AMDI0009/PNP0D80) not found");
+        } else if (gInitAttempts == 0U || gInitAttempts == 14U) {
+            SYSLOG("amds0ix", "LPS0 PEP device (AMDI0009/PNP0D80) not found (attempt=%u)",
+                   gInitAttempts + 1U);
         }
     }
 
-    SYSLOG("amds0ix", "hw init done: cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmc=%d metrics=%d rtcWake=%d strictWake=%d",
-           gCStateBase, static_cast<unsigned>(gCfg.mode), gMwaitIbe ? 1 : 0,
-           gX2apic ? 1 : 0, (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
-           gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0);
-
     __atomic_store_n(&gHwReady, 2, __ATOMIC_RELEASE);
-    publishBootTelemetry();
+    const bool telOk = publishBootTelemetry();
+    const bool complete = gCpuInitDone &&
+                          (gCfg.noPmc || gPmcVa != nullptr) &&
+                          (gCfg.noLps0 || gPepDev != nullptr) &&
+                          telOk;
+
+    if (complete || gInitAttempts == 0U) {
+        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmc=%d metrics=%d pep=%s rtcWake=%d strictWake=%d",
+               gInitAttempts + 1U, complete ? 1 : 0, gCStateBase, static_cast<unsigned>(gCfg.mode),
+               gMwaitIbe ? 1 : 0, gX2apic ? 1 : 0,
+               (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
+               gPepDev != nullptr ? gPepDev->getName() : "none",
+               gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0);
+    }
+
+    __atomic_store_n(&gInitBusy, 0, __ATOMIC_RELEASE);
+    return complete;
 }
 
 static void deferredInitCallback(thread_call_param_t, thread_call_param_t) {
-    initHardwareOnce();
+    if (__atomic_load_n(&gInitStopped, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const bool done = initHardwareStep();
+    if (!done && !__atomic_load_n(&gInitStopped, __ATOMIC_ACQUIRE) &&
+        ++gInitAttempts < 15U && gInitCall != nullptr) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(gInitCall, deadline);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -589,16 +668,24 @@ static void dictSetBool(OSDictionary *dict, const char *key, bool val) {
 }
 
 static void populateHwTelemetryDict(OSDictionary *dict) {
-    if (OSString *verStr = OSString::withCString("1.2.0")) {
+    if (OSString *verStr = OSString::withCString("1.2.1")) {
         dict->setObject("Version", verStr);
         verStr->release();
     }
     dictSetBool(dict, "HwReady", (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) == 2));
+    dictSetBool(dict, "PmHaltRouted", gPmHaltRouted);
+    dictSetBool(dict, "AcpiRouted", gAcpiRouted);
+    dictSetBool(dict, "FadtResolved", (gFadt != nullptr));
     dictSetBool(dict, "PmcMapped", (gPmcVa != nullptr));
     dictSetBool(dict, "MetricsMapped", (gSmuMetricsVa != nullptr));
     dictSetU64(dict, "SmuVersion", gSmuVersion, 32);
     dictSetU64(dict, "ActiveConstraints", gActiveConstraints, 32);
     dictSetBool(dict, "PepFound", (gPepDev != nullptr));
+    const char *pepName = (gPepDev != nullptr && gPepDev->getName() != nullptr) ? gPepDev->getName() : "none";
+    if (OSString *pepStr = OSString::withCString(pepName)) {
+        dict->setObject("PepName", pepStr);
+        pepStr->release();
+    }
     dictSetU64(dict, "MsftMask", gMsftMask, 32);
     dictSetU64(dict, "MsftRev", gMsftRev, 32);
     dictSetU64(dict, "AmdMask", gAmdMask, 32);
@@ -610,14 +697,14 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetU64(dict, "SleepCount", gSleepCount, 32);
 }
 
-static void publishBootTelemetry() {
+static bool publishBootTelemetry() {
     IOPMrootDomain *rootDomain = IOService::getPMRootDomain();
     if (rootDomain == nullptr) {
-        return;
+        return false;
     }
-    OSDictionary *dict = OSDictionary::withCapacity(24);
+    OSDictionary *dict = OSDictionary::withCapacity(28);
     if (dict == nullptr) {
-        return;
+        return false;
     }
     populateHwTelemetryDict(dict);
     if (gPmcVa != nullptr) {
@@ -625,6 +712,7 @@ static void publishBootTelemetry() {
     }
     rootDomain->setProperty("AMDS0ixTelemetry", dict);
     dict->release();
+    return true;
 }
 
 static void publishSleepTelemetry() {
@@ -934,8 +1022,14 @@ static uint32_t hookGetSystemStateForSleepType(void *self, uint32_t sleepType) {
 }
 
 static void hookSleepPlatform(void *self) {
-    if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) != 2) {
-        initHardwareOnce();
+    __atomic_store_n(&gInitStopped, true, __ATOMIC_RELEASE);
+    if (gInitCall != nullptr) {
+        thread_call_cancel_wait(gInitCall);
+    }
+    if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) != 2 ||
+        (!gCfg.noPmc && gPmcVa == nullptr) ||
+        (!gCfg.noLps0 && gPepDev == nullptr)) {
+        (void)initHardwareStep();
     }
 
     gLastSummary.valid = false;
@@ -1001,6 +1095,8 @@ static void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
     if (!patcher.routeMultiple(KernelPatcher::KernelID, &req, 1)) {
         SYSLOG("amds0ix", "failed to route _pmCPUHalt (%d)", patcher.getError());
         patcher.clearError();
+    } else {
+        gPmHaltRouted = true;
     }
 }
 
@@ -1038,6 +1134,7 @@ static void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         SYSLOG("amds0ix", "failed to route AppleACPIPlatform (%d)", patcher.getError());
         patcher.clearError();
     } else {
+        gAcpiRouted = true;
         SYSLOG("amds0ix", "routed AppleACPIPlatform S0ix sleep/wake hooks");
     }
 }

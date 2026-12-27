@@ -50,7 +50,6 @@ xcrun clang \
     -target x86_64-apple-macos11.0 \
     -mkernel \
     -O2 \
-    -fapple-kext \
     -isysroot "${SDK_ROOT}" \
     -I"${MACKERNEL_DIR}/Headers" \
     "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}" \
