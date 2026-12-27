@@ -52,6 +52,7 @@ resolve_item() {
 AMDS0IX_KEXT="$(resolve_item "AMDS0ixSleep.kext")"
 XHCI_KEXT="$(resolve_item "XhciNudge.kext")"
 SSDT_S0IX="$(resolve_item "SSDT-S0ix.aml")"
+SSDT_WAKE="$(resolve_item "SSDT-FA507XV-Wake.aml")"
 SSDT_ALIB="$(resolve_item "SSDT-ALIBFix.aml")"
 
 [[ -d "${AMDS0IX_KEXT}" && -f "${AMDS0IX_KEXT}/Contents/MacOS/AMDS0ixSleep" ]] || {
@@ -63,9 +64,10 @@ SSDT_ALIB="$(resolve_item "SSDT-ALIBFix.aml")"
     exit 1
 }
 [[ -f "${SSDT_S0IX}" ]] || SSDT_S0IX="${REPO_DIR}/ACPI/SSDT-S0ix.aml"
+[[ -f "${SSDT_WAKE}" ]] || SSDT_WAKE="${REPO_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
 [[ -f "${SSDT_ALIB}" ]] || SSDT_ALIB="${REPO_DIR}/ACPI/SSDT-ALIBFix.aml"
-[[ -f "${SSDT_S0IX}" && -f "${SSDT_ALIB}" ]] || {
-    echo "Error: SSDT-S0ix.aml or SSDT-ALIBFix.aml missing." >&2
+[[ -f "${SSDT_S0IX}" && -f "${SSDT_WAKE}" && -f "${SSDT_ALIB}" ]] || {
+    echo "Error: SSDT-S0ix.aml, SSDT-FA507XV-Wake.aml, or SSDT-ALIBFix.aml missing." >&2
     exit 1
 }
 
@@ -144,6 +146,9 @@ fi
 mkdir -p "${OC_DIR}/ACPI" "${OC_DIR}/Kexts"
 if [[ "${STAGE}" != "kext" ]]; then
     cp -f --no-preserve=all "${SSDT_S0IX}" "${OC_DIR}/ACPI/SSDT-S0ix.aml"
+    cp -f --no-preserve=all "${SSDT_WAKE}" "${OC_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
+else
+    rm -f "${OC_DIR}/ACPI/SSDT-S0ix.aml" "${OC_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
 fi
 rm -rf "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
 copy_tree_fat_safe "${AMDS0IX_KEXT}" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
@@ -174,13 +179,18 @@ with open(cfg_path, "rb") as f:
     cfg = plistlib.load(f)
 
 acpi_add = cfg["ACPI"]["Add"]
-acpi_add = [e for e in acpi_add if e.get("Path") != "SSDT-S0ix.aml"]
+acpi_add = [e for e in acpi_add if e.get("Path") not in ("SSDT-S0ix.aml", "SSDT-FA507XV-Wake.aml")]
 if stage != "kext":
-  acpi_add.append({
-    "Comment": "Enable Darwin _SB.LPS0 S0ix deep-idle support",
-    "Enabled": True,
-    "Path": "SSDT-S0ix.aml",
-  })
+    acpi_add.append({
+        "Comment": "Enable Darwin _SB.LPS0 + _GPE.LXEN S0ix deep-idle support",
+        "Enabled": True,
+        "Path": "SSDT-S0ix.aml",
+    })
+    acpi_add.append({
+        "Comment": "Enable Darwin LID0/PWRB PRW0 GPE 0x04 S0ix wake on FA507XV",
+        "Enabled": True,
+        "Path": "SSDT-FA507XV-Wake.aml",
+    })
 cfg["ACPI"]["Add"] = acpi_add
 
 kernel_add = cfg["Kernel"]["Add"]

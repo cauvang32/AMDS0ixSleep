@@ -6,21 +6,25 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.3.1`)
+## Components & Features (`v1.4.0`)
 
-1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0`)**
-   - Exposes `\_SB.LPS0 -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`) and lets XNU sleep without BIOS `_S3_`.
-2. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
+1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
+   - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
+2. **`ACPI/SSDT-FA507XV-Wake.aml` (`PRW0` S0 Wake GPE)**
+   - Adds Darwin-only `PRW0 = Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatform` publishes `acpi-wake-s0-gpe` and arms EC `GPE 0x04` during S0ix sleep.
+3. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
-3. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
+4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-4. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.3.1 — Lilu Plugin)**
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.4.0 — Lilu Plugin)**
    - **Sleep State Routing:** Remaps sleep types `1, 2, 3, 7` from `S3` to `S0` (`_acpi_idle_kernel`, 64-bit long mode without real-mode BIOS S3 FACS wake vector) while keeping S4/S5 shutdown untouched.
-   - **EC Modern Standby Control:** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit callbacks around `sleepPlatform` so the ASUS EC enters standby and wakes LEDs/fans cleanly.
+   - **Deadlock-Free EC Modern Standby Control (`AMDS0ixPlatformAction`):** Evaluates `\_SB_.PEP_` (`AMDI0009`) LPS0 `_DSM` Display Off/On and Entry/Exit inside XNU's `IOPlatformSleepAction` / `IOPlatformWakeAction` (while all 16 CPUs are online and `AppleACPIEC` is alive) instead of inside `sleepPlatform()`, and publishes telemetry 500 ms post-wake.
+   - **IOAPIC Wake Routing (`SCI` + AMD `GPIO IRQ 7`):** Ensures `FADT.sciInterrupt` and `pinctrl_amd` (`IRQ 7`) IOAPIC redirection entries with valid vectors (`0x20..0xEF`) are unmasked and routed to BSP during `_pmCPUHalt(3)` and restored cleanly on exit.
+   - **Opt-In Persistent Stage Trace (`amds0ix_trace=0xNN`):** Writes stage markers (`0xA0..0xAC`) to a verified-empty extended CMOS slot (`0x80..0xFF`) so any hard-reset hang can be diagnosed on the next boot.
    - **SMU Hardware S0i3 Telemetry (ported from Linux `amd_pmc`):**
      - Reads Phoenix PMC `idlemask` (`0x0D14`, `0x0F14` on Strix) before/after sleep.
      - Queries `SMU_MSG_LOG_GETDRAM_ADDR_LO/HI` (`0x05`/`0x04`) and `SMU_MSG_GET_SUP_CONSTRAINTS` (`0x09`), resets/starts logging (`0x07`/`0x06`) before sleep, and flushes `struct smu_metrics` (`0x250` bytes via `SMU_MSG_LOG_DUMP_DATA = 0x08`) on wake.
-     - Publishes `S0i3LastStatus`, `S0i3LastTimeUs`, `IdlemaskBefore/After`, and human-readable IP-block blockers (`DISPLAY`, `GFX`, `NBIO`, `USB3_0`, `USB4_0`, etc.) to `syslog` and `IOPMrootDomain` (`AMDS0ixTelemetry`).
+     - Publishes `S0i3LastStatus`, `S0i3LastTimeUs`, `IdlemaskBefore/After`, IOAPIC/DSM masks, and human-readable IP-block blockers (`DISPLAY`, `GFX`, `NBIO`, `USB3_0`, `USB4_0`, etc.) to `syslog` and `IOPMrootDomain` (`AMDS0ixTelemetry`).
    - **Backpack-Safe Wake Filtering:**
      - Masks PM1 RTC DarkWake alarms (`PM1_EN` bit 10) by default (`amds0ix_rtc_wake=0`) so scheduled timers cannot silently wake the laptop inside a bag.
      - Optional `amds0ix_strict_wake=1` ignores stray PCI/USB/APIC interrupts and wakes **only** on physical Power Button (`PM1`) or Lid/EC (`GPE0` bit 4).
@@ -56,8 +60,8 @@ cd ../AMDS0ixSleep && chmod +x build.sh && ./build.sh
 # Step 1 (safest): install ONLY AMDS0ixSleep.kext first to verify kext load + PMC/PEP probe
 sudo ./scripts/install-to-ocesp.sh --stage kext --dist ./dist
 
-# Step 2 (once Step 1 boots cleanly with USB working): add SSDT-S0ix + sleep-aware XhciNudge + Linux-safe ALIB
-sudo ./scripts/install-to-ocesp.sh --stage full --dist ./dist
+# Step 2 (once Step 1 boots cleanly with USB working): add SSDT-S0ix + SSDT-FA507XV-Wake (recommended; keeps your working XhciNudge/ALIB)
+sudo ./scripts/install-to-ocesp.sh --stage ssdt --dist ./dist
 ```
 
 ---
@@ -97,6 +101,8 @@ sudo ./scripts/install-to-ocesp.sh --stage full --dist ./dist
 | `amds0ix_nometrics=1` | `0` | Disable SMU DRAM S0i3 residency / blocker readback |
 | `amds0ix_mode=c3\|c2\|mwait` | `c3` | Select deep idle entry (`0x415` C3, `0x414` C2, or `MWAIT ECX=1`) |
 | `amds0ix_ec_wake=0` | `1` | Disable `GPE 0x4` (`EC0`/Lid) wake (Power Button only) |
+| `amds0ix_gpio_wake=0` | `1` | Disable `IRQ 7` (`pinctrl_amd` GPIO) IOAPIC wake unmasking during halt |
+| `amds0ix_trace=0x88` | off (`0`) | Opt-in extended CMOS (`0x80..0xFF`) stage markers (`0xA0..0xAC`) across resets |
 | `amds0ix_nolps0=1` | `0` | Skip `\_SB_.PEP_` LPS0 `_DSM` calls |
 | `amds0ix_nopmc=1` | `0` | Skip AMD PMC mailbox calls |
 | `xhcinudge=0` | `1` | Disable `XhciNudge.kext` timer (`xhcinudge=<ms>` sets interval) |

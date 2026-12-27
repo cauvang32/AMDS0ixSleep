@@ -61,6 +61,32 @@ constexpr uint16_t kDefaultPmTmrPort     = 0x0808U;
 constexpr uint32_t kPmTmrMask24          = 0x00FFFFFFU;
 constexpr uint32_t kPmTmrFastSpinTicks   = 716U;        // ~200 us at 3.579545 MHz
 
+// I/O APIC MMIO & Wake Routing Constants (AMD Phoenix FCH)
+constexpr uint32_t kIoapicPhysBase       = 0xFEC00000U;
+constexpr uint32_t kIoapicMapSize        = 0x1000U;
+constexpr uint32_t kIoapicRegVer         = 0x01U;
+constexpr uint32_t kIoapicRedTblBase     = 0x10U;
+constexpr uint32_t kIoapicRteMaskBit     = (1U << 16);
+constexpr uint32_t kAmdGpioIrq           = 7U;          // pinctrl_amd (AMDI0030)
+
+// Opt-in extended CMOS (ports 0x72/0x73, 0x80..0xFF) stage trace markers
+enum TraceStage : uint8_t {
+    kTraceNone              = 0x00,
+    kTraceBoot              = 0xA0,
+    kTraceSleepAction       = 0xA1,
+    kTraceDsmDispOff        = 0xA2,
+    kTraceDsmEntered        = 0xA3,
+    kTraceSleepPlatform     = 0xA4,
+    kTraceHaltEnter         = 0xA5,
+    kTraceSmuHintOn         = 0xA6,
+    kTraceWakeLoopExit      = 0xA7,
+    kTraceSmuHintOff        = 0xA8,
+    kTraceSleepPlatformExit = 0xA9,
+    kTraceWakeAction        = 0xAA,
+    kTraceDsmExited         = 0xAB,
+    kTracePublished         = 0xAC,
+};
+
 // PM1 Event Status / Enable bits (ACPI Spec Table 4-16 / 4-17)
 constexpr uint16_t kPm1TmrSts            = (1U << 0);
 constexpr uint16_t kPm1BmSts             = (1U << 4);
@@ -233,10 +259,12 @@ struct Config {
     bool     noPmc      = false;
     bool     noMetrics  = false; // amds0ix_nometrics=1 disables DRAM metrics readback
     bool     ecWake     = true;  // GPE 0x4 (EC0/Lid) wake
+    bool     gpioWake   = true;  // amds0ix_gpio_wake=0 disables IRQ 7 (pinctrl_amd) IOAPIC unmask
     bool     rtcWake    = false; // Bag-safe default: ignore PM1 RTC DarkWake alarms
     bool     strictWake = false; // amds0ix_strict_wake=1: ignore IRR device wakes (PM1+GPE only)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
+    uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
 };
 
 // -----------------------------------------------------------------------------
@@ -444,6 +472,58 @@ struct IdleEscalationState {
         return true;
     }
 };
+
+struct IoapicRteUpdate {
+    bool     valid = false;
+    uint32_t newLo = 0;
+    uint32_t newHi = 0;
+};
+
+/// Compute unmasked IOAPIC redirection table entry routed to BSP when physical
+/// destination mode is used. Refuses unallocated/exception vectors (< 0x20 or >= 0xF0).
+inline IoapicRteUpdate computeWakeIoapicRte(uint32_t origLo, uint32_t origHi, uint8_t bspApicId) {
+    const uint32_t vector = origLo & 0xFFU;
+    if (vector < 0x20U || vector >= 0xF0U) {
+        return { false, origLo, origHi };
+    }
+    const uint32_t newLo = origLo & ~kIoapicRteMaskBit;
+    uint32_t newHi = origHi;
+    if (((origLo >> 11) & 1U) == 0U) {
+        newHi = (origHi & 0x00FFFFFFU) | (static_cast<uint32_t>(bspApicId) << 24);
+    }
+    return { true, newLo, newHi };
+}
+
+/// Only accept extended CMOS indices (0x80..0xFF) via ports 0x72/0x73; never
+/// touch standard checksummed CMOS (0x00..0x7F).
+inline bool isValidTraceIndex(uint32_t idx) {
+    return (idx >= 0x80U && idx <= 0xFFU);
+}
+
+/// Only overwrite an empty byte or our own 0xA0..0xAF trace marker.
+inline bool isSafeTraceSlotValue(uint8_t val) {
+    return (val == 0x00U || (val >= 0xA0U && val <= 0xAFU));
+}
+
+inline const char *traceStageName(uint8_t stage) {
+    switch (stage) {
+        case kTraceNone:              return "none";
+        case kTraceBoot:              return "boot_init";
+        case kTraceSleepAction:       return "sleep_action_start";
+        case kTraceDsmDispOff:        return "dsm_display_off";
+        case kTraceDsmEntered:        return "dsm_entered";
+        case kTraceSleepPlatform:     return "sleep_platform_enter";
+        case kTraceHaltEnter:         return "halt_enter";
+        case kTraceSmuHintOn:         return "smu_os_hint_1";
+        case kTraceWakeLoopExit:      return "wake_loop_exit";
+        case kTraceSmuHintOff:        return "smu_os_hint_0";
+        case kTraceSleepPlatformExit: return "sleep_platform_exit";
+        case kTraceWakeAction:        return "wake_action_start";
+        case kTraceDsmExited:         return "dsm_exited";
+        case kTracePublished:         return "telemetry_published";
+        default:                      return "unknown";
+    }
+}
 
 } // namespace AMDS0ix
 

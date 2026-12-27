@@ -166,6 +166,53 @@ static void testIdleEscalation() {
     std::printf("PASS: testIdleEscalation\n");
 }
 
+static void testWakeIoapicRteAndCmosTrace() {
+    // Reject vectors < 0x20 or >= 0xF0 (never unmask unallocated/exception vectors)
+    assert(!computeWakeIoapicRte(kIoapicRteMaskBit | 0x00U, 0U, 0U).valid);
+    assert(!computeWakeIoapicRte(kIoapicRteMaskBit | 0x1FU, 0U, 0U).valid);
+    assert(!computeWakeIoapicRte(kIoapicRteMaskBit | 0xF0U, 0U, 0U).valid);
+    assert(!computeWakeIoapicRte(kIoapicRteMaskBit | 0xFFU, 0U, 0U).valid);
+
+    // Physical destination mode: unmask + route destination to BSP APIC ID (e.g. 0)
+    const uint32_t origPhysLo = kIoapicRteMaskBit | (1U << 15) | (1U << 13) | 0x47U; // level, active-low, vec 0x47
+    const uint32_t origPhysHi = (0x0AU << 24) | 0x00123456U;
+    const IoapicRteUpdate updPhys = computeWakeIoapicRte(origPhysLo, origPhysHi, 0x00U);
+    assert(updPhys.valid);
+    assert((updPhys.newLo & kIoapicRteMaskBit) == 0U);
+    assert((updPhys.newLo & 0xFFU) == 0x47U);
+    assert((updPhys.newHi >> 24) == 0x00U);
+    assert((updPhys.newHi & 0x00FFFFFFU) == 0x00123456U);
+
+    // Logical destination mode (bit 11 = 1): unmask while preserving logical dest field
+    const uint32_t origLogLo = kIoapicRteMaskBit | (1U << 11) | 0x51U;
+    const uint32_t origLogHi = (0xFFU << 24);
+    const IoapicRteUpdate updLog = computeWakeIoapicRte(origLogLo, origLogHi, 0x00U);
+    assert(updLog.valid);
+    assert((updLog.newLo & kIoapicRteMaskBit) == 0U);
+    assert(updLog.newHi == origLogHi);
+
+    // Extended CMOS trace index & value safety guards
+    assert(!isValidTraceIndex(0x00U));
+    assert(!isValidTraceIndex(0x60U));
+    assert(!isValidTraceIndex(0x7FU));
+    assert(isValidTraceIndex(0x80U));
+    assert(isValidTraceIndex(0x9CU));
+    assert(isValidTraceIndex(0xFFU));
+    assert(!isValidTraceIndex(0x100U));
+
+    assert(isSafeTraceSlotValue(0x00U));
+    assert(isSafeTraceSlotValue(kTraceBoot));
+    assert(isSafeTraceSlotValue(kTracePublished));
+    assert(!isSafeTraceSlotValue(0x55U));
+    assert(!isSafeTraceSlotValue(0xB0U));
+
+    assert(std::strcmp(traceStageName(kTraceBoot), "boot_init") == 0);
+    assert(std::strcmp(traceStageName(kTraceSleepAction), "sleep_action_start") == 0);
+    assert(std::strcmp(traceStageName(kTraceHaltEnter), "halt_enter") == 0);
+    assert(std::strcmp(traceStageName(kTracePublished), "telemetry_published") == 0);
+    std::printf("PASS: testWakeIoapicRteAndCmosTrace\n");
+}
+
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
@@ -174,6 +221,7 @@ int main() {
     testIrrDeltaAndBagSafeWakeEval();
     testFormatSmuBlockers();
     testIdleEscalation();
+    testWakeIoapicRteAndCmosTrace();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;
 }

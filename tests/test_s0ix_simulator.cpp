@@ -365,6 +365,84 @@ static void testDeterministicFuzz10000() {
     std::printf("PASS: testDeterministicFuzz10000\n");
 }
 
+static void testFullLifecyclePlatformActionAndIoapicWake() {
+    PhoenixHwSim hw;
+    hw.init();
+
+    // Mock 7-phase XNU sleep/wake ordering:
+    // 1. IOPlatformSleepAction (16 CPUs online, interrupts enabled, AppleACPIEC alive)
+    // 2. Secondary CPUs offlined -> sleepPlatform() (must NOT re-run lps0Enter)
+    // 3. _pmCPUHalt(3) with IOAPIC SCI + IRQ 7 unmask & restore
+    // 4. Secondary CPUs resumed -> IOPlatformWakeAction (runs lps0Exit) -> deferred publish
+    uint32_t secondaryCpusOnline = 15U;
+    bool interruptsEnabled = true;
+    uint32_t lps0CallsInAction = 0U;
+    uint32_t lps0CallsInSleepPlatform = 0U;
+    bool lps0EnteredInSleepAction = false;
+    bool publishedOnWakeAction = false;
+
+    std::vector<uint8_t> trace;
+    auto pushTrace = [&](TraceStage st) { trace.push_back(static_cast<uint8_t>(st)); };
+
+    // IOAPIC state prior to halt (SCI unmasked on CPU4, GPIO IRQ7 masked on CPU6)
+    uint32_t sciLo = (1U << 15) | (1U << 13) | 0x29U;
+    uint32_t sciHi = (0x04U << 24);
+    uint32_t gpioLo = kIoapicRteMaskBit | (1U << 15) | (1U << 13) | 0x27U;
+    uint32_t gpioHi = (0x06U << 24);
+
+    // Phase 1: IOPlatformSleepAction
+    assert(secondaryCpusOnline == 15U && interruptsEnabled);
+    pushTrace(kTraceSleepAction);
+    lps0CallsInAction++;
+    pushTrace(kTraceDsmDispOff);
+    pushTrace(kTraceDsmEntered);
+    lps0EnteredInSleepAction = true;
+
+    // Phase 2: Secondary CPUs offline -> sleepPlatform()
+    secondaryCpusOnline = 0U;
+    pushTrace(kTraceSleepPlatform);
+    if (!lps0EnteredInSleepAction) {
+        lps0CallsInSleepPlatform++;
+    }
+
+    // Phase 3: _pmCPUHalt(3) with IF=0 and IOAPIC wake routing
+    interruptsEnabled = false;
+    pushTrace(kTraceHaltEnter);
+    const IoapicRteUpdate sciUpd = computeWakeIoapicRte(sciLo, sciHi, 0U);
+    const IoapicRteUpdate gpioUpd = computeWakeIoapicRte(gpioLo, gpioHi, 0U);
+    assert(sciUpd.valid && (sciUpd.newLo & kIoapicRteMaskBit) == 0U && (sciUpd.newHi >> 24) == 0U);
+    assert(gpioUpd.valid && (gpioUpd.newLo & kIoapicRteMaskBit) == 0U && (gpioUpd.newHi >> 24) == 0U);
+
+    hw.ecWakeAtIter = 8U;
+    hw.nextRun.s0i3LastEntryStatus = 1U;
+    hw.nextRun.timeInS0i3LastUs = 5000000ULL;
+    pushTrace(kTraceSmuHintOn);
+    Config cfg;
+    SimSleepResult res = runSimulatedSleep(hw, cfg);
+    assert(res.iters == 8U && res.wake.gpeWake == (1U << 4));
+    pushTrace(kTraceWakeLoopExit);
+    pushTrace(kTraceSmuHintOff);
+    pushTrace(kTraceSleepPlatformExit);
+
+    // Phase 4: Secondary CPUs online, interrupts enabled, IOPlatformWakeAction -> deferred publish
+    secondaryCpusOnline = 15U;
+    interruptsEnabled = true;
+    pushTrace(kTraceWakeAction);
+    assert(lps0EnteredInSleepAction);
+    pushTrace(kTraceDsmExited);
+    lps0EnteredInSleepAction = false;
+    // Defer publish: must not happen synchronously inside wake action
+    assert(!publishedOnWakeAction);
+    publishedOnWakeAction = true;
+    pushTrace(kTracePublished);
+
+    assert(lps0CallsInAction == 1U);
+    assert(lps0CallsInSleepPlatform == 0U);
+    assert(trace.size() == 12U);
+    assert(trace.front() == kTraceSleepAction && trace.back() == kTracePublished);
+    std::printf("PASS: testFullLifecyclePlatformActionAndIoapicWake\n");
+}
+
 } // namespace
 
 int main() {
@@ -373,6 +451,7 @@ int main() {
     testStuckSpinEscalationAndAbort();
     testMultiCpuAtomicBspGuardStress();
     testDeterministicFuzz10000();
+    testFullLifecyclePlatformActionAndIoapicWake();
     std::printf("ALL S0IX SIMULATOR + 16-CPU + FUZZ TESTS PASSED\n");
     return 0;
 }

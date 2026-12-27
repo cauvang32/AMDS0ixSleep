@@ -48,6 +48,7 @@ printf 'xhci-v110' > "${MOCK_DIST}/XhciNudge.kext/Contents/MacOS/XhciNudge"
 printf 'xhci-sig' > "${MOCK_DIST}/XhciNudge.kext/Contents/_CodeSignature/CodeResources"
 cp "${REPO_DIR}/XhciNudge/Info.plist" "${MOCK_DIST}/XhciNudge.kext/Contents/Info.plist"
 cp "${REPO_DIR}/ACPI/SSDT-S0ix.aml" "${MOCK_DIST}/ACPI/SSDT-S0ix.aml"
+cp "${REPO_DIR}/ACPI/SSDT-FA507XV-Wake.aml" "${MOCK_DIST}/ACPI/SSDT-FA507XV-Wake.aml"
 cp "${REPO_DIR}/ACPI/SSDT-ALIBFix.aml" "${MOCK_DIST}/ACPI/SSDT-ALIBFix.aml"
 
 if [[ ${EUID} -eq 0 && -n "${SUDO_USER:-}" ]]; then
@@ -117,6 +118,7 @@ echo "=== Case 1: Fresh install onto mock OCESP ==="
 
 cmp -s "${MOCK_ESP}/EFI/OC-PRISTINE-BACKUP/config.plist" "${TMP_ROOT}/pristine.config.plist"
 cmp -s "${MOCK_OC}/ACPI/SSDT-S0ix.aml" "${REPO_DIR}/ACPI/SSDT-S0ix.aml"
+cmp -s "${MOCK_OC}/ACPI/SSDT-FA507XV-Wake.aml" "${REPO_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
 cmp -s "${MOCK_OC}/ACPI/SSDT-ALIBFix.aml" "${REPO_DIR}/ACPI/SSDT-ALIBFix.aml"
 [[ "$(cat "${MOCK_OC}/Kexts/AMDS0ixSleep.kext/Contents/MacOS/AMDS0ixSleep")" == "amds0ix-v110" ]]
 [[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge")" == "xhci-v110" ]]
@@ -129,7 +131,7 @@ with open(sys.argv[1], "rb") as f:
     cfg = plistlib.load(f)
 
 acpi_paths = [e["Path"] for e in cfg["ACPI"]["Add"]]
-assert acpi_paths == ["SSDT-ALIBFix.aml", "SSDT-S0ix.aml"], f"Bad ACPI: {acpi_paths}"
+assert acpi_paths == ["SSDT-ALIBFix.aml", "SSDT-S0ix.aml", "SSDT-FA507XV-Wake.aml"], f"Bad ACPI: {acpi_paths}"
 
 k_paths = [e["BundlePath"] for e in cfg["Kernel"]["Add"]]
 assert k_paths == ["Lilu.kext", "AMDS0ixSleep.kext", "XhciNudge.kext"], f"Bad Kernel: {k_paths}"
@@ -160,6 +162,7 @@ with open(sys.argv[1], "rb") as f:
     cfg = plistlib.load(f)
 
 assert [e["Path"] for e in cfg["ACPI"]["Add"]].count("SSDT-S0ix.aml") == 1
+assert [e["Path"] for e in cfg["ACPI"]["Add"]].count("SSDT-FA507XV-Wake.aml") == 1
 assert [e["BundlePath"] for e in cfg["Kernel"]["Add"]].count("AMDS0ixSleep.kext") == 1
 args = cfg["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"].split()
 assert args.count("amds0ixdbg=1") == 1
@@ -206,6 +209,7 @@ echo "=== Case 6: default kext stage leaves XhciNudge/ALIB/SSDT-S0ix untouched =
 [[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge")" == "old-xhci" ]]
 [[ "$(cat "${MOCK_OC}/ACPI/SSDT-ALIBFix.aml")" == "old-alib" ]]
 [[ ! -e "${MOCK_OC}/ACPI/SSDT-S0ix.aml" ]]
+[[ ! -e "${MOCK_OC}/ACPI/SSDT-FA507XV-Wake.aml" ]]
 [[ -d "${MOCK_OC}/Kexts/AMDS0ixSleep.kext" ]]
 python3 - "${MOCK_OC}/config.plist" << 'PY'
 import plistlib, sys
@@ -227,6 +231,7 @@ cmp -s "${MOCK_OC}/config.plist" "${TMP_ROOT}/pristine.config.plist"
 [[ "$(cat "${MOCK_OC}/ACPI/SSDT-ALIBFix.aml")" == "old-alib" ]]
 [[ ! -e "${MOCK_OC}/Kexts/AMDS0ixSleep.kext" ]]
 [[ ! -e "${MOCK_OC}/ACPI/SSDT-S0ix.aml" ]]
+[[ ! -e "${MOCK_OC}/ACPI/SSDT-FA507XV-Wake.aml" ]]
 echo "PASS: Case 4 full rollback assertions"
 
 echo "=== Case 5: Rollback from Linux-side backup onto ESP ==="
@@ -245,5 +250,6 @@ LATEST_LINUX_BACKUP="${LATEST_LINUX_BACKUP%/Kexts/AMDS0ixSleep.kext}"
 [[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/MacOS/XhciNudge")" == "xhci-v110" ]]
 [[ "$(cat "${MOCK_OC}/Kexts/XhciNudge.kext/Contents/_CodeSignature/CodeResources")" == "xhci-sig" ]]
 cmp -s "${MOCK_OC}/ACPI/SSDT-S0ix.aml" "${REPO_DIR}/ACPI/SSDT-S0ix.aml"
+cmp -s "${MOCK_OC}/ACPI/SSDT-FA507XV-Wake.aml" "${REPO_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
 echo "PASS: Case 5 Linux-backup rollback assertions"
 echo "ALL OCESP SCRIPT E2E TESTS PASSED"

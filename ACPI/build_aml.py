@@ -73,11 +73,25 @@ def build_alib_fix() -> bytes:
 
 def build_s0ix() -> bytes:
     osi_darwin = b"_OSI\x0dDarwin\x00"
-    if_node = wrap_pkg(0xA0, osi_darwin + b"\xa4\x01")  # Return (One)
-    method_body = b"LPS0\x00" + if_node + b"\xa4\x00"    # Return (Zero)
-    method_node = wrap_pkg(0x14, method_body)
-    scope_node = wrap_pkg(0x10, b"\x5c_SB_" + method_node)
-    return build_ssdt(b"AMDS0X", b"S0IX    ", 1, 0x20260408, scope_node)
+    if_lps0 = wrap_pkg(0xA0, osi_darwin + b"\xa4\x01")
+    m_lps0 = wrap_pkg(0x14, b"LPS0\x00" + if_lps0 + b"\xa4\x00")
+    scope_sb = wrap_pkg(0x10, b"\x5c_SB_" + m_lps0)
+
+    if_lxen = wrap_pkg(0xA0, osi_darwin + b"\xa4\x01")
+    m_lxen = wrap_pkg(0x14, b"LXEN\x00" + if_lxen + b"\xa4\x00")
+    scope_gpe = wrap_pkg(0x10, b"\x5c_GPE" + m_lxen)
+
+    return build_ssdt(b"AMDS0X", b"S0IX    ", 2, 0x20260408, scope_sb + scope_gpe)
+
+
+def build_fa507xv_wake() -> bytes:
+    osi_darwin = b"_OSI\x0dDarwin\x00"
+    pkg = wrap_pkg(0x12, b"\x02\x0a\x04\x0a\x03")
+    name_prw0 = b"\x08PRW0" + pkg
+    if_node = wrap_pkg(0xA0, osi_darwin + name_prw0)
+    scope_lid0 = wrap_pkg(0x10, b"\x5c\x2e_SB_LID0" + if_node)
+    scope_pwrb = wrap_pkg(0x10, b"\x5c\x2e_SB_PWRB" + if_node)
+    return build_ssdt(b"AMDS0X", b"FA507WAK", 1, 0x20260408, scope_lid0 + scope_pwrb)
 
 
 # ---- Strict AML structural verifier ----
@@ -127,14 +141,61 @@ def verify_aml(raw: bytes, expected_table: str) -> str:
     pos = 36
     assert raw[pos] == 0x10, f"Expected ScopeOp 0x10 at {pos}, got {raw[pos]:#x}"
     scope_len, p = read_pkg_length(raw, pos + 1)
-    assert pos + 1 + scope_len == len(raw), "Scope PkgLength does not reach EOF"
+    scope_end = pos + 1 + scope_len
+    if expected_table in ("ALIB",):
+        assert scope_end == len(raw), "Scope PkgLength does not reach EOF"
     scope_name, p = read_name_path(raw, p)
+    if expected_table == "WAKE":
+        assert scope_name == "\\_SB_.LID0", f"Unexpected first WAKE scope: {scope_name}"
+        assert raw[p] == 0xA0, f"Expected IfOp 0xA0 in LID0 scope, got {raw[p]:#x}"
+        if_start = p + 1
+        if_len, p = read_pkg_length(raw, if_start)
+        osi_name, p = read_name_path(raw, p)
+        assert osi_name == "_OSI"
+        assert raw[p] == 0x0D
+        s_end = raw.index(b"\x00", p + 1)
+        assert raw[p + 1 : s_end] == b"Darwin"
+        p = s_end + 1
+        assert raw[p : p + 5] == b"\x08PRW0"
+        p += 5
+        assert raw[p] == 0x12
+        pkg_len, p = read_pkg_length(raw, p + 1)
+        assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
+        p += 5
+        assert p == if_start + if_len == scope_end
+        assert raw[p] == 0x10
+        sc2_start = p + 1
+        sc2_len, p = read_pkg_length(raw, sc2_start)
+        assert sc2_start + sc2_len == len(raw)
+        sc2_name, p = read_name_path(raw, p)
+        assert sc2_name == "\\_SB_.PWRB", f"Unexpected second WAKE scope: {sc2_name}"
+        assert raw[p] == 0xA0
+        if2_start = p + 1
+        if2_len, p = read_pkg_length(raw, if2_start)
+        osi2_name, p = read_name_path(raw, p)
+        assert osi2_name == "_OSI"
+        assert raw[p] == 0x0D
+        s2_end = raw.index(b"\x00", p + 1)
+        assert raw[p + 1 : s2_end] == b"Darwin"
+        p = s2_end + 1
+        assert raw[p : p + 5] == b"\x08PRW0"
+        p += 5
+        assert raw[p] == 0x12
+        pkg2_len, p = read_pkg_length(raw, p + 1)
+        assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
+        p += 5
+        assert p == if2_start + if2_len == len(raw)
+        return (
+            f"SSDT FA507WAK (len={length}, csum=0x{csum:02x}): "
+            f"Scope(\\_SB_.LID0 & \\_SB_.PWRB) If(_OSI(Darwin))->Name(PRW0,{{0x04,0x03}})"
+        )
+
     assert scope_name == "\\_SB_", f"Unexpected scope: {scope_name}"
 
     assert raw[p] == 0x14, f"Expected MethodOp 0x14, got {raw[p]:#x}"
     m_start = p + 1
     m_len, p = read_pkg_length(raw, m_start)
-    assert m_start + m_len == len(raw), "Method PkgLength mismatch"
+    assert m_start + m_len == scope_end, "Method PkgLength mismatch"
     m_name, p = read_name_path(raw, p)
     m_flags = raw[p]
     p += 1
@@ -174,8 +235,39 @@ def verify_aml(raw: bytes, expected_table: str) -> str:
         assert p == if_start + if_len, "If block boundary mismatch"
         assert raw[p : p + 2] == b"\xa4\x00", "Expected trailing Return (Zero)"
         p += 2
+        assert p == scope_end, "Expected first Scope(\\_SB_) to end after LPS0"
+
+        assert raw[p] == 0x10, f"Expected second ScopeOp 0x10 for \\_GPE, got {raw[p]:#x}"
+        sc2_start = p + 1
+        sc2_len, p = read_pkg_length(raw, sc2_start)
+        assert sc2_start + sc2_len == len(raw), "Second Scope PkgLength does not reach EOF"
+        sc2_name, p = read_name_path(raw, p)
+        assert sc2_name == "\\_GPE", f"Expected \\_GPE, got {sc2_name}"
+        assert raw[p] == 0x14, f"Expected MethodOp 0x14 for LXEN, got {raw[p]:#x}"
+        m2_start = p + 1
+        m2_len, p = read_pkg_length(raw, m2_start)
+        assert m2_start + m2_len == len(raw)
+        m2_name, p = read_name_path(raw, p)
+        assert m2_name == "LXEN" and raw[p] == 0x00
+        p += 1
+        assert raw[p] == 0xA0
+        if2_start = p + 1
+        if2_len, p = read_pkg_length(raw, if2_start)
+        osi2_name, p = read_name_path(raw, p)
+        assert osi2_name == "_OSI" and raw[p] == 0x0D
+        s2_end = raw.index(b"\x00", p + 1)
+        assert raw[p + 1 : s2_end] == b"Darwin"
+        p = s2_end + 1
+        assert raw[p : p + 2] == b"\xa4\x01"
+        p += 2
+        assert p == if2_start + if2_len
+        assert raw[p : p + 2] == b"\xa4\x00"
+        p += 2
         assert p == len(raw)
-        desc = f"SSDT S0IX (len={length}, csum=0x{csum:02x}): Scope({scope_name}) Method({m_name}, args={m_flags}) If(_OSI({osi_arg}))->One; Return(Zero)"
+        desc = (
+            f"SSDT S0IX (len={length}, csum=0x{csum:02x}): "
+            f"Scope(\\_SB_.LPS0) + Scope(\\_GPE.LXEN) If(_OSI(Darwin))->One; Return(Zero)"
+        )
     else:
         raise ValueError(expected_table)
     return desc
@@ -189,25 +281,33 @@ def main():
 
     alib_path = os.path.join(HERE, "SSDT-ALIBFix.aml")
     s0ix_path = os.path.join(HERE, "SSDT-S0ix.aml")
+    wake_path = os.path.join(HERE, "SSDT-FA507XV-Wake.aml")
 
     alib_aml = build_alib_fix()
     s0ix_aml = build_s0ix()
+    wake_aml = build_fa507xv_wake()
 
-    if args.verify and os.path.exists(alib_path) and os.path.exists(s0ix_path):
+    if args.verify and os.path.exists(alib_path) and os.path.exists(s0ix_path) and os.path.exists(wake_path):
         with open(alib_path, "rb") as f:
             alib_disk = f.read()
         with open(s0ix_path, "rb") as f:
             s0ix_disk = f.read()
+        with open(wake_path, "rb") as f:
+            wake_disk = f.read()
         assert alib_disk == alib_aml, "On-disk SSDT-ALIBFix.aml differs from generator output"
         assert s0ix_disk == s0ix_aml, "On-disk SSDT-S0ix.aml differs from generator output"
+        assert wake_disk == wake_aml, "On-disk SSDT-FA507XV-Wake.aml differs from generator output"
     else:
         with open(alib_path, "wb") as f:
             f.write(alib_aml)
         with open(s0ix_path, "wb") as f:
             f.write(s0ix_aml)
+        with open(wake_path, "wb") as f:
+            f.write(wake_aml)
 
     print("OK:", verify_aml(alib_aml, "ALIB"))
     print("OK:", verify_aml(s0ix_aml, "LPS0"))
+    print("OK:", verify_aml(wake_aml, "WAKE"))
 
     if args.install_stage:
         shutil.copy2(alib_path, STAGE_ALIB)

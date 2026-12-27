@@ -26,18 +26,24 @@ jobs:
       - name: Verify ACPICA iasl compile & disassemble round-trip + assertions
         run: |
           mkdir -p /tmp/acpi-test
-          cp ACPI/SSDT-ALIBFix.dsl ACPI/SSDT-S0ix.dsl ACPI/SSDT-ALIBFix.aml ACPI/SSDT-S0ix.aml /tmp/acpi-test/
+          cp ACPI/SSDT-ALIBFix.dsl ACPI/SSDT-S0ix.dsl ACPI/SSDT-FA507XV-Wake.dsl \
+             ACPI/SSDT-ALIBFix.aml ACPI/SSDT-S0ix.aml ACPI/SSDT-FA507XV-Wake.aml /tmp/acpi-test/
           iasl -ve /tmp/acpi-test/SSDT-ALIBFix.dsl
           iasl -ve /tmp/acpi-test/SSDT-S0ix.dsl
+          iasl -ve /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
           iasl -d /tmp/acpi-test/SSDT-ALIBFix.aml
           iasl -d /tmp/acpi-test/SSDT-S0ix.aml
+          iasl -d /tmp/acpi-test/SSDT-FA507XV-Wake.aml
           grep -q 'Method (ALIB, 2, NotSerialized)' /tmp/acpi-test/SSDT-ALIBFix.dsl
           grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-ALIBFix.dsl
           grep -q 'Return (\\_SB.XLIB (Arg0, Arg1))' /tmp/acpi-test/SSDT-ALIBFix.dsl
           grep -q 'Method (LPS0, 0, NotSerialized)' /tmp/acpi-test/SSDT-S0ix.dsl
+          grep -q 'Method (LXEN, 0, NotSerialized)' /tmp/acpi-test/SSDT-S0ix.dsl
           grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-S0ix.dsl
+          grep -q 'Name (PRW0, Package (0x02)' /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
           cat /tmp/acpi-test/SSDT-ALIBFix.dsl
           cat /tmp/acpi-test/SSDT-S0ix.dsl
+          cat /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
 
       - name: Run ACPICA acpiexec real AML VM simulation (Darwin vs Linux _OSI)
         run: |
@@ -180,7 +186,7 @@ jobs:
           mkdir -p dist/ACPI dist/scripts release-assets
           cp -R XhciNudge/build/XhciNudge.kext dist/
           cp -R AMDS0ixSleep/build/AMDS0ixSleep.kext dist/
-          cp ACPI/SSDT-S0ix.aml ACPI/SSDT-ALIBFix.aml dist/ACPI/
+          cp ACPI/SSDT-S0ix.aml ACPI/SSDT-FA507XV-Wake.aml ACPI/SSDT-ALIBFix.aml dist/ACPI/
           cp scripts/install-to-ocesp.sh scripts/rollback-ocesp.sh dist/scripts/
           cp LICENSE README.md dist/
           (cd dist && find . -type f ! -name SHA256SUMS.txt | sort | xargs shasum -a 256 > SHA256SUMS.txt)
@@ -239,9 +245,10 @@ jobs:
           Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
 
           ### Included in this release zip
-          - \`AMDS0ixSleep.kext\` (\`v1.3.1\`) — Lilu plugin with fixed \`_realmain\`/\`_antimain\` linkage, routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\`, Phoenix PMC \`SMU_MSG_OS_HINT\`, S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), boot-time \`AMDS0ixTelemetry\`, and bag-safe wake filters
+          - \`AMDS0ixSleep.kext\` (\`v1.4.0\`) — Lilu plugin + \`AMDS0ixPlatformAction\` (\`IOPlatformSleepAction\` / \`IOPlatformWakeAction\` LPS0 \`_DSM\`, eliminating single-CPU \`AppleACPIEC\` deadlocks), IOAPIC \`SCI\` + \`IRQ 7\` (\`pinctrl_amd\`) wake routing, \`_acpi_idle_kernel\` routing, Phoenix PMC \`SMU_MSG_OS_HINT\` + S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), opt-in extended CMOS stage trace (\`amds0ix_trace=0x80..0xFF\`), and bag-safe wake filters
           - \`XhciNudge.kext\` (\`v1.3.1\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
-          - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` (\`_OSI("Darwin")\`)
+          - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` + \`\\_GPE.LXEN\` (\`_OSI("Darwin")\`)
+          - \`ACPI/SSDT-FA507XV-Wake.aml\` — Darwin-only \`PRW0\` (\`GPE 0x04\`) on \`\\_SB.LID0\` and \`\\_SB.PWRB\`
           - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
           - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Staged installer (\`--stage kext|ssdt|full\`), automatic \`OC-PRISTINE-BACKUP\`, auto-repair for invalid \`Misc -> Debug\`, and 1-command Ubuntu recovery
           - \`LICENSE\` (MIT), \`README.md\`, and \`SHA256SUMS.txt\`

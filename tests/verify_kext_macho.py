@@ -163,10 +163,15 @@ def check_kext(kext_path: str, kind: str, lilu_exports: set):
     elif kind == "amds0ixsleep":
         assert plist["CFBundleIdentifier"] == "local.AMDS0ixSleep"
         assert "as.vit9696.Lilu" in plist.get("OSBundleLibraries", {})
+        personalities = plist.get("IOKitPersonalities", {})
+        assert "AMDS0ixPlatformAction" in personalities, "AMDS0ixSleep Info.plist missing AMDS0ixPlatformAction personality"
+        assert personalities["AMDS0ixPlatformAction"].get("IOClass") == "AMDS0ixPlatformAction"
         for req_def in [
             "_AMDS0ixSleep_kern_start",
             "_AMDS0ixSleep_kern_stop",
             "__ZN12AMDS0ixSleep5startEP9IOService",
+            "__ZN21AMDS0ixPlatformAction5startEP9IOService",
+            "__ZN21AMDS0ixPlatformAction20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_",
         ]:
             assert req_def in defined, f"AMDS0ixSleep missing export {req_def}"
         for req_imp in [
