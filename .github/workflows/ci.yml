@@ -39,14 +39,25 @@ jobs:
           cat /tmp/acpi-test/SSDT-ALIBFix.dsl
           cat /tmp/acpi-test/SSDT-S0ix.dsl
 
-      - name: Run C++17 unit tests under g++ AND clang++ (ASan + UBSan)
+      - name: Run ACPICA acpiexec real AML VM simulation (Darwin vs Linux _OSI)
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_gcc
-          /tmp/test_amds0ix_gcc
-          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_clang
-          /tmp/test_amds0ix_clang
+          chmod +x tests/test_acpi_aml_exec.sh
+          ./tests/test_acpi_aml_exec.sh
+
+      - name: Run C++17 unit tests, Phoenix S0ix simulator (16-CPU + 10k fuzz) & XhciNudge sim under g++ AND clang++ (ASan + UBSan)
+        run: |
+          for compiler in g++ clang++; do
+            echo "=== Testing with ${compiler} ==="
+            "${compiler}" -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+              tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix
+            /tmp/test_amds0ix
+            "${compiler}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
+              tests/test_s0ix_simulator.cpp -o /tmp/test_s0ix_sim
+            /tmp/test_s0ix_sim
+            "${compiler}" -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+              tests/test_xhcinudge_core.cpp -o /tmp/test_xhcinudge
+            /tmp/test_xhcinudge
+          done
 
       - name: ShellCheck & syntax-lint all scripts and Info.plists
         run: |
@@ -55,7 +66,8 @@ jobs:
             AMDS0ixSleep/build.sh \
             scripts/install-to-ocesp.sh \
             scripts/rollback-ocesp.sh \
-            tests/test_ocesp_scripts.sh
+            tests/test_ocesp_scripts.sh \
+            tests/test_acpi_aml_exec.sh
           python3 - << 'PY'
           import plistlib
           for p in ["XhciNudge/Info.plist", "AMDS0ixSleep/Info.plist"]:
@@ -144,11 +156,22 @@ jobs:
             --amds0ixsleep AMDS0ixSleep/build/AMDS0ixSleep.kext \
             --lilu-bin .deps/lilu-bin/Lilu.kext/Contents/MacOS/Lilu
 
-      - name: Run C++17 unit tests on macOS x86_64 (ASan + UBSan)
+          python3 tests/test_verify_gate_negative.py \
+            --xhcinudge XhciNudge/build/XhciNudge.kext \
+            --amds0ixsleep AMDS0ixSleep/build/AMDS0ixSleep.kext \
+            --lilu-bin .deps/lilu-bin/Lilu.kext/Contents/MacOS/Lilu
+
+      - name: Run C++17 unit & simulator tests on macOS x86_64 (ASan + UBSan)
         run: |
           clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             tests/test_amds0ix_core.cpp -o /tmp/test_amds0ix_macos
           /tmp/test_amds0ix_macos
+          clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
+            tests/test_s0ix_simulator.cpp -o /tmp/test_s0ix_sim_macos
+          /tmp/test_s0ix_sim_macos
+          clang++ -arch x86_64 -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            tests/test_xhcinudge_core.cpp -o /tmp/test_xhcinudge_macos
+          /tmp/test_xhcinudge_macos
 
       - name: Package dist bundle, release zip & SHA256SUMS
         run: |
@@ -216,16 +239,16 @@ jobs:
           Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
 
           ### Included in this release zip
-          - \`AMDS0ixSleep.kext\` (\`v1.2.1\`) — Lilu plugin routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\` (matching \`_HID\`/\`name\`/\`compatible\`), Phoenix PMC \`SMU_MSG_OS_HINT\`, hardware S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), retryable boot-time \`AMDS0ixTelemetry\`, and bag-safe RTC/IRQ wake filters
-          - \`XhciNudge.kext\` (\`v1.2.1\`) — Synchronous \`registerPrioritySleepWakeInterest\` sleep/wake pause patch with fixed \`CAPLENGTH\`/\`USBSTS\` and proper \`kmod_info_t\` entry points
+          - \`AMDS0ixSleep.kext\` (\`v1.3.0\`) — Lilu plugin routing sleep to \`_acpi_idle_kernel\`, EC LPS0 \`_DSM\` (matching \`_HID\`/\`name\`/\`compatible\`), Phoenix PMC \`SMU_MSG_OS_HINT\`, hardware S0i3 metrics readback (\`SMU_MSG_LOG_DUMP_DATA\`), retryable boot-time \`AMDS0ixTelemetry\`, and bag-safe RTC/IRQ wake filters
+          - \`XhciNudge.kext\` (\`v1.3.0\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
           - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` (\`_OSI("Darwin")\`)
           - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
           - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Staged installer (\`--stage kext|ssdt|full\`), automatic \`OC-PRISTINE-BACKUP\`, auto-repair for invalid \`Misc -> Debug\`, and 1-command Ubuntu recovery
           - \`LICENSE\` (MIT), \`README.md\`, and \`SHA256SUMS.txt\`
 
           ### CI Verification Passed
-          - \`ubuntu-latest\`: ACPICA \`iasl -ve\` & \`iasl -d\` round-trip, dual-compiler (\`g++\` & \`clang++\`) C++17 ASan+UBSan unit tests, \`shellcheck\`, and E2E \`OCESP\` install/rollback test suite
-          - \`macos-15-intel\`: \`x86_64\` \`MacKernelSDK\` + \`Lilu 1.7.2\` build, \`plutil -lint\`, \`codesign --verify\`, Mach-O symbol gate (\`verify_kext_macho.py\`), and macOS \`x86_64\` ASan+UBSan unit tests
+          - \`ubuntu-latest\`: ACPICA \`iasl -ve\`/\`-d\` + real \`acpiexec\` AML VM execution (\`Darwin\` vs \`Linux\`), dual-compiler (\`g++\` & \`clang++\`) ASan+UBSan hardware S0ix simulator (16-CPU atomic stress + 10k fuzzer) & \`XhciNudge\` D3->D0 wake simulator, \`shellcheck\`, and E2E \`OCESP\` tests including real loopback FAT32 (\`vfat\`) cross-UID copy/rollback
+          - \`macos-15-intel\`: \`x86_64\` \`MacKernelSDK\` + \`Lilu 1.7.2\` build, \`plutil -lint\`, \`codesign --verify\`, strict \`_kmod_info\` + Mach-O symbol gate (plus negative gate self-test), and macOS \`x86_64\` ASan+UBSan simulator tests
 
           ### Quick SHA-256
           \`\`\`

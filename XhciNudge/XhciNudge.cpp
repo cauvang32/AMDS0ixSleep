@@ -19,11 +19,13 @@ extern "C" {
 #include <kern/thread_call.h>
 }
 
+#include "XhciNudgeCore.hpp"
+
 namespace {
 
 constexpr uint32_t kMaxControllers   = 8;
 constexpr uint32_t kMaxTargets       = 8;
-constexpr uint32_t kLapicPhysBase    = 0xFEE00000U;
+constexpr uint32_t kLapicPhysBase    = XhciNudgeCore::kLapicPhysBase;
 constexpr uint32_t kLapicMapSize     = 0x1000U;
 constexpr uint32_t kMsrApicBase      = 0x0000001BU;
 constexpr uint32_t kMsrX2ApicIcr     = 0x00000830U;
@@ -50,7 +52,6 @@ struct NudgeTarget {
 
 static uint32_t gIntervalMs    = 1;
 static uint32_t gTicksPerCheck = 1000;
-static uint32_t gTick          = 0;
 static bool     gX2apic        = false;
 
 static IOMemoryMap      *gLapicMap = nullptr;
@@ -63,8 +64,10 @@ static XhciController gCtl[kMaxControllers] {};
 static uint32_t    gTargetCount = 0;
 static NudgeTarget gTarget[kMaxTargets] {};
 
-static volatile bool gSleeping   = false;
-static volatile bool gTerminated = false;
+static XhciNudgeCore::WakeRescanState gWakeState {};
+static volatile uint8_t               gFastRescanReq = 0;
+static volatile bool                  gSleeping      = false;
+static volatile bool                  gTerminated    = false;
 
 static inline uint64_t rdmsr64(uint32_t msr) {
     uint32_t lo = 0, hi = 0;
@@ -191,12 +194,13 @@ static void scanControllers() {
         IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
         if (map != nullptr) {
             slot.bar0Map = map;
-            if (map->getLength() >= 0x101U) {
-                uint8_t *capBase = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
-                const uint8_t capLen = *reinterpret_cast<const volatile uint8_t *>(capBase);
-                if (capLen <= 0xFEU) {
-                    slot.opRegsVa = capBase + capLen;
-                }
+            uint8_t *capBase = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+            const uint8_t rawCapLen = (map->getLength() >= 1U)
+                ? *reinterpret_cast<const volatile uint8_t *>(capBase)
+                : 0U;
+            const uint8_t opOff = XhciNudgeCore::parseOpRegsOffset(rawCapLen, map->getLength());
+            if (opOff != 0U) {
+                slot.opRegsVa = capBase + opOff;
             }
         }
         gCtlCount++;
@@ -212,29 +216,14 @@ static void refreshTargets() {
             continue;
         }
 
-        if (c.dev->extendedConfigRead16(0x00) == 0xFFFF) {
-            continue;
-        }
-
-        if (c.pmCapOff != 0) {
-            const uint16_t pmcsr = c.dev->extendedConfigRead16(c.pmCapOff + 4);
-            if ((pmcsr & 0x3U) != 0) {
-                continue; // Not in D0
-            }
-        }
-
+        const uint16_t vendorId = c.dev->extendedConfigRead16(0x00);
+        const bool hasPmCap = (c.pmCapOff != 0);
+        const uint16_t pmcsr = hasPmCap ? c.dev->extendedConfigRead16(c.pmCapOff + 4) : 0U;
         const uint16_t cmd = c.dev->extendedConfigRead16(0x04);
-        if ((cmd & 0x2U) == 0) {
-            continue; // Memory space disabled
-        }
-
         const uint16_t msiCtrl = c.dev->extendedConfigRead16(c.msiCapOff + 2);
-        if ((msiCtrl & 0x1U) == 0) {
-            continue; // MSI not enabled
-        }
+        const uint32_t usbsts = *reinterpret_cast<volatile uint32_t *>(c.opRegsVa + 4U);
 
-        // Check USBSTS.HCHalted (opRegs + 0x04, bit 0)
-        if ((*reinterpret_cast<volatile uint32_t *>(c.opRegsVa + 4U) & 0x1U) != 0) {
+        if (!XhciNudgeCore::isXhciRunning(vendorId, pmcsr, hasPmCap, cmd, msiCtrl, usbsts)) {
             continue;
         }
 
@@ -243,14 +232,11 @@ static void refreshTargets() {
         const uint32_t dataOff = c.msiCapOff + 8U + (is64 * 4U);
         const uint16_t msgData = c.dev->extendedConfigRead16(dataOff);
 
-        if ((msgAddr & 0xFFF00000U) != kLapicPhysBase) {
+        uint8_t vector = 0;
+        uint8_t apicId = 0;
+        if (!XhciNudgeCore::decodeMsiTarget(msgAddr, msgData, &vector, &apicId)) {
             continue;
         }
-        const uint8_t vector = static_cast<uint8_t>(msgData & 0xFFU);
-        if (vector < 0x20U) {
-            continue;
-        }
-        const uint8_t apicId = static_cast<uint8_t>((msgAddr >> 12) & 0xFFU);
 
         if (found < kMaxTargets) {
             const bool changed = (gTarget[found].vector != vector) ||
@@ -274,14 +260,16 @@ static void tick(thread_call_param_t /*param0*/, thread_call_param_t /*param1*/)
         return;
     }
 
-    if (gTick % gTicksPerCheck == 0) {
+    if (__atomic_exchange_n(&gFastRescanReq, 0, __ATOMIC_ACQ_REL) != 0) {
+        (void)gWakeState.onHasPoweredOn();
+    }
+
+    if (gWakeState.shouldRescan(gTicksPerCheck)) {
         if (gCtlCount < kMaxControllers) {
             scanControllers();
         }
         refreshTargets();
     }
-
-    gTick++;
 
     const uint32_t count = gTargetCount;
     for (uint32_t i = 0; i < count && i < kMaxTargets; ++i) {
@@ -331,22 +319,37 @@ IOReturn XhciNudge::powerEventHandler(void * /*target*/,
             if (gCall != nullptr) {
                 thread_call_cancel_wait(gCall);
             }
+            gWakeState.onWillSleep();
             IOLog("XhciNudge: paused for power transition (0x%08x)\n",
                   static_cast<unsigned int>(messageType));
             return kIOReturnSuccess;
 
+        case kIOMessageSystemWillPowerOn:
+            // Resume early with 25 ms rapid rescan so xHCI D3->D0 resume doesn't miss MSIs
+            if (__atomic_exchange_n(&gSleeping, false, __ATOMIC_ACQ_REL)) {
+                (void)gWakeState.onWillPowerOn();
+                gTargetCount = 0;
+                scheduleNextTick(10);
+                IOLog("XhciNudge: early wake resume (WillPowerOn, 25 ms rapid rescan)\n");
+            }
+            return kIOReturnSuccess;
+
         case kIOMessageSystemHasPoweredOn:
-            __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
-            gTick        = 0;
-            gTargetCount = 0;
-            // Allow 50 ms after wake for xHCI controllers to finish D0 restoration
-            scheduleNextTick(50);
-            IOLog("XhciNudge: resumed after wake\n");
+            if (__atomic_exchange_n(&gSleeping, false, __ATOMIC_ACQ_REL)) {
+                (void)gWakeState.onHasPoweredOn();
+                gTargetCount = 0;
+                scheduleNextTick(10);
+                IOLog("XhciNudge: resumed on HasPoweredOn\n");
+            } else {
+                __atomic_store_n(&gFastRescanReq, 1, __ATOMIC_RELEASE);
+            }
             return kIOReturnSuccess;
 
         case kIOMessageSystemWillNotSleep:
-            __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
-            scheduleNextTick(gIntervalMs);
+            if (__atomic_exchange_n(&gSleeping, false, __ATOMIC_ACQ_REL)) {
+                gWakeState.onWillNotSleep();
+                scheduleNextTick(gIntervalMs);
+            }
             return kIOReturnSuccess;
 
         default:
@@ -410,7 +413,7 @@ bool XhciNudge::start(IOService *provider) {
         IOLog("XhciNudge: warning - could not register sleep/wake notifier\n");
     }
 
-    IOLog("XhciNudge: 1.2.1 (sleep-aware) nudging XHCI controllers every %u ms (%s)\n",
+    IOLog("XhciNudge: 1.3.0 (sleep-aware + WillPowerOn rapid rescan) nudging XHCI controllers every %u ms (%s)\n",
           gIntervalMs, gX2apic ? "x2apic" : "xapic");
 
     thread_call_enter(gCall);
