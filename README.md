@@ -99,6 +99,30 @@ sudo ./scripts/install-to-ocesp.sh --stage kext --dist ./dist
 
 ---
 
+## Troubleshooting: Fan/LEDs Stay On or the Screen Stays Black
+
+Treat a warm chassis or fans that keep running during a sleep test as a failed low-power test. Do not put the laptop in a bag, repeat long tests, or assume a delayed lid/keyboard wake means sleep is healthy. Stop testing and use the documented rollback if the machine becomes hot or unreliable. The `-amds0ixoff` boot argument disables the kext hooks but does not remove ACPI tables already added by OpenCore.
+
+After a short desk test and wake, capture the following before another sleep:
+
+```bash
+date
+pmset -g log | tail -n 100
+pmset -g assertions
+ioreg -rd1 -c IOPMrootDomain | grep -A 60 AMDS0ixTelemetry
+/usr/bin/log show --style compact --last 15m --predicate 'eventMessage CONTAINS "amds0ix" OR eventMessage CONTAINS "AMDS0ix" OR eventMessage CONTAINS "XhciNudge"'
+```
+
+Use the evidence to distinguish these cases:
+
+- **Low-power entry failed or is unverified:** `S0i3LastStatus` is false (when present), `FchS0i3ResidencyUs` is near zero, or residency is far shorter than the measured sleep interval. First check `PmcMapped`, `MetricsMapped`, and `FchSscMapped`; absent telemetry is inconclusive. Then check `LastBlockers`, `IdlemaskBefore/After`, `Lps0EnterOkMask`, and the sleep summary. The LPS0 mask records successful ACPI method evaluation; it does not prove firmware entered S0i3.
+- **The system woke, but the panel stayed black:** nonzero `LastWakePm1`, `LastWakeGpe`, or `LastWakeGpio` alongside a completed wake action indicates a wake path ran. If S0i3 residency is also close to the sleep interval, investigate display/GPU resume separately from wake-source configuration. The optional `-nvrmnopm` test is relevant only when NullMoth's NVIDIA driver is installed; it is not a general sleep fix.
+- **Wake source is still unclear:** collect the full telemetry and logs rather than changing GPE numbers or enabling diagnostic timer wake. A correct `_PRW`/GPE on a different laptop cannot be inferred from this FA507XV SSDT.
+
+Linux is useful as a reference for ACPI LPS0 sequencing, AMD PMC SMU logging, blocker metrics, and wake-source diagnosis ([Linux `s2idle.c`](https://github.com/torvalds/linux/blob/master/drivers/acpi/x86/s2idle.c), [`amd/pmc/pmc.c`](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/amd/pmc/pmc.c), and [AMD Zen debugging guidance](https://docs.kernel.org/arch/x86/amd-debugging.html)). It does not validate this macOS kext's custom XNU CPU/APIC halt and resume path. The CI simulator likewise cannot establish real-hardware sleep, thermal safety, wake reliability, or panel resume.
+
+---
+
 ## Backpack-Safety Verification Checklist (Run Before Putting in a Bag!)
 
 **NEVER place the sleeping laptop inside a closed bag until ALL checks pass on your desk:**
