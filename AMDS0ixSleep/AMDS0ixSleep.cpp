@@ -187,6 +187,9 @@ static bool             gTraceRefused     = false;
 static bool             gTraceWriteOk     = false;
 static uint8_t          gPrevTraceByte    = 0;
 static uint8_t          gCurTraceByte     = 0;
+static bool             gFreeSlotsScanned = false;
+static uint32_t         gFreeTraceCount   = 0;
+static char             gFreeTraceBuf[48] {};
 
 // ACPI / FADT
 static const AcpiFadtLayout *gFadt = nullptr;
@@ -279,6 +282,7 @@ struct LastSleepSummary {
     uint32_t   d3UnboundCount        = 0;
     uint8_t    bspApicId             = 0;
     WakeStatus wake                  = {};
+    bool       testWake              = false;
     bool       spinAbort             = false;
     bool       lps0ViaPlatformAction = false;
     bool       valid                 = false;
@@ -842,11 +846,33 @@ static inline void recordTrace(uint8_t stage) {
     }
 }
 
+static void scanFreeTraceSlotsOnce() {
+    if (gFreeSlotsScanned) {
+        return;
+    }
+    gFreeSlotsScanned = true;
+    uint8_t snap[128] {};
+    for (uint32_t i = 0U; i < 128U; ++i) {
+        snap[i] = cmosExtRead(static_cast<uint8_t>(0x80U + i));
+    }
+    gFreeTraceCount = formatFreeTraceSlots(snap, gFreeTraceBuf, sizeof(gFreeTraceBuf), 8U);
+    SYSLOG("amds0ix", "free CMOS trace slots (%u total): %s",
+           gFreeTraceCount, gFreeTraceBuf[0] != '\0' ? gFreeTraceBuf : "none");
+}
+
 static void initTraceSlotOnce() {
-    if (gTraceInitialized || gCfg.traceIndex == 0U) {
+    if (gTraceInitialized) {
+        return;
+    }
+    if (gCfg.traceIndex == 0U) {
+        if (gCfg.debug) {
+            gTraceInitialized = true;
+            scanFreeTraceSlotsOnce();
+        }
         return;
     }
     gTraceInitialized = true;
+    scanFreeTraceSlotsOnce();
     if (!isValidTraceIndex(gCfg.traceIndex)) {
         gTraceRefused = true;
         return;
@@ -854,8 +880,9 @@ static void initTraceSlotOnce() {
     gPrevTraceByte = cmosExtRead(gCfg.traceIndex);
     if (!isSafeTraceSlotValue(gPrevTraceByte)) {
         gTraceRefused = true;
-        SYSLOG("amds0ix", "trace byte 0x%02x refused: non-empty value 0x%02x (in firmware use)",
-               gCfg.traceIndex, gPrevTraceByte);
+        SYSLOG("amds0ix", "trace byte 0x%02x refused: non-empty value 0x%02x (in firmware use); free=[%s]",
+               gCfg.traceIndex, gPrevTraceByte,
+               gFreeTraceBuf[0] != '\0' ? gFreeTraceBuf : "none");
         return;
     }
     cmosExtWrite(gCfg.traceIndex, kTraceBoot);
@@ -1038,7 +1065,7 @@ static bool initHardwareStep() {
     const bool complete = prerequisitesReady && telOk;
 
     if (complete || gInitAttempts == 0U) {
-        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmReg=%d apC3=%d haltOff=0x%x ioapic=%d fch=%d hpet=%d amdGpio=%d(p0=0x%08x,p54=0x%08x) atkd=%d pmc=%d metrics=%d pep=%s actions=%d d3Unbound=%d d3Igfx=%d rtcWake=%d strictWake=%d gpioWake=%d tmrWake=%d",
+        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmReg=%d apC3=%d haltOff=0x%x ioapic=%d fch=%d hpet=%d amdGpio=%d(p0=0x%08x,p54=0x%08x) atkd=%d pmc=%d metrics=%d pep=%s actions=%d d3Unbound=%d d3Igfx=%d d3NvAudio=%d rtcWake=%d strictWake=%d gpioWake=%d tmrWake=%d testMs=%u",
                gInitAttempts + 1U, complete ? 1 : 0, gCStateBase, static_cast<unsigned>(gCfg.mode),
                gMwaitIbe ? 1 : 0, gX2apic ? 1 : 0, gPmRegistered ? 1 : 0, gCfg.apC3 ? 1 : 0, gCpuHaltStateOff,
                (gIoapicVa != nullptr) ? 1 : 0,
@@ -1049,8 +1076,9 @@ static bool initHardwareStep() {
                (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
                gPepDev != nullptr ? gPepDev->getName() : "none",
                gPlatformActionsRegistered ? 1 : 0,
-               gCfg.d3Unbound ? 1 : 0, gCfg.d3Igfx ? 1 : 0,
-               gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0, gCfg.gpioWake ? 1 : 0, gCfg.tmrWake ? 1 : 0);
+               gCfg.d3Unbound ? 1 : 0, gCfg.d3Igfx ? 1 : 0, gCfg.d3NvidiaAudio ? 1 : 0,
+               gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0, gCfg.gpioWake ? 1 : 0,
+               gCfg.tmrWake ? 1 : 0, gCfg.testMs);
     }
 
     __atomic_store_n(&gInitBusy, 0, __ATOMIC_RELEASE);
@@ -1141,7 +1169,8 @@ static void enterUnboundPciD3() {
 
         UInt8 pmCap = 0;
         const bool hasPmCap = (dev->findPCICapability(kIOPCIPowerManagementCapability, &pmCap) != 0 && pmCap != 0);
-        if (!shouldPutUnboundPciInD3(classCode24, vid, did, hasClient, hasPmCap, gCfg.d3Igfx)) {
+        if (!shouldPutUnboundPciInD3(classCode24, vid, did, hasClient, hasPmCap,
+                                     gCfg.d3Igfx, gCfg.d3NvidiaAudio)) {
             continue;
         }
 
@@ -1295,6 +1324,18 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetBool(dict, "ApC3Enabled", gCfg.apC3);
     dictSetBool(dict, "D3UnboundEnabled", gCfg.d3Unbound);
     dictSetBool(dict, "D3IgfxEnabled", gCfg.d3Igfx);
+    dictSetBool(dict, "D3NvAudioEnabled", gCfg.d3NvidiaAudio);
+    dictSetBool(dict, "KbdBlEnabled", gCfg.kbdBl);
+    dictSetBool(dict, "EcDrainEnabled", gCfg.ecDrain);
+    dictSetBool(dict, "Pc6Enabled", gCfg.pc6);
+    dictSetBool(dict, "HpetFixEnabled", gCfg.hpetFix);
+    dictSetU64(dict, "TestMs", gCfg.testMs, 32);
+    const char *modeStr = (gCfg.mode == IdleMode::Mwait) ? "mwait"
+                        : (gCfg.mode == IdleMode::C2) ? "c2" : "c3";
+    if (OSString *mStr = OSString::withCString(modeStr)) {
+        dict->setObject("IdleMode", mStr);
+        mStr->release();
+    }
     dictSetU64(dict, "CpuHaltStateOff", gCpuHaltStateOff, 32);
     dictSetU64(dict, "ApHalts", __atomic_load_n(&gApHalts, __ATOMIC_ACQUIRE), 32);
     dictSetU64(dict, "ApWakes", __atomic_load_n(&gApWakes, __ATOMIC_ACQUIRE), 32);
@@ -1320,6 +1361,13 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetBool(dict, "StrictWake", gCfg.strictWake);
     dictSetBool(dict, "TmrWake", gCfg.tmrWake);
     dictSetU64(dict, "SleepCount", gSleepCount, 32);
+    if (gFreeSlotsScanned) {
+        dictSetU64(dict, "TraceFreeCount", gFreeTraceCount, 32);
+        if (OSString *freeStr = OSString::withCString(gFreeTraceBuf)) {
+            dict->setObject("TraceFreeSlots", freeStr);
+            freeStr->release();
+        }
+    }
     if (gCfg.traceIndex != 0U) {
         dictSetU64(dict, "TraceByte", gCfg.traceIndex, 8);
         dictSetU64(dict, "PrevTraceByte", gPrevTraceByte, 8);
@@ -1477,6 +1525,7 @@ static void publishSleepTelemetry() {
     dictSetU64(dict, "LastWakeGpio", gLastSummary.wake.gpioWake, 32);
     dictSetU64(dict, "LastWakeIrr", gLastSummary.wake.irrWake, 32);
     dictSetBool(dict, "LastWakeTmr", gLastSummary.wake.tmrWake);
+    dictSetBool(dict, "LastTestWake", gLastSummary.testWake);
     dictSetU64(dict, "LastSleepIters", gLastSummary.iters, 32);
     dictSetU64(dict, "LastPmTmrTicks", gLastSummary.pmTmrTicks, 32);
     dictSetBool(dict, "LastSpinAbort", gLastSummary.spinAbort);
@@ -1858,7 +1907,9 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
     const uint32_t gpe0EnDuring = readGpeEnables(gpe0, gpeLen);
 
     WakeStatus wake {};
+    bool testWake = false;
     uint32_t iters = 0;
+    uint64_t elapsedTicks = 0ULL;
     IdleEscalationState esc(gCfg.mode, gMwaitIbe);
     const uint32_t sleepStartTmr = ioIn32(pmTmr) & kPmTmrMask24;
 
@@ -1906,7 +1957,13 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
 
         const uint32_t t1 = ioIn32(pmTmr) & kPmTmrMask24;
         const uint32_t dtTicks = (t1 - t0) & kPmTmrMask24;
+        elapsedTicks += dtTicks;
         iters++;
+
+        if (shouldTriggerTestWake(elapsedTicks, gCfg.testMs)) {
+            testWake = true;
+            break;
+        }
 
         if (!esc.recordIteration(dtTicks)) {
             break;
@@ -2009,6 +2066,7 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
     gLastSummary.bspApicId             = bspApicId;
     gLastSummary.lps0ViaPlatformAction = __atomic_load_n(&gLps0EnteredInSleepAction, __ATOMIC_ACQUIRE);
     gLastSummary.wake                  = wake;
+    gLastSummary.testWake              = testWake;
     gLastSummary.spinAbort             = esc.abortedSpin;
     gLastSummary.valid                 = true;
 }
@@ -2399,6 +2457,12 @@ static void parseBootArgs() {
     parseBoolArg("amds0ix_pc6", &gCfg.pc6, true);
     parseBoolArg("amds0ix_hpet_fix", &gCfg.hpetFix, true);
     parseBoolArg("amds0ix_d3igpu", &gCfg.d3Igfx, true);
+    parseBoolArg("amds0ix_d3nvaudio", &gCfg.d3NvidiaAudio, true);
+
+    uint32_t testMsArg = 0;
+    if (PE_parse_boot_argn("amds0ix_test_ms", &testMsArg, sizeof(testMsArg))) {
+        gCfg.testMs = clampTestWakeMs(testMsArg);
+    }
 
     uint32_t tmp = 0;
     if (PE_parse_boot_argn("amds0ix_cstate_port", &tmp, sizeof(tmp)) && tmp > 0 && tmp < 0x10000U) {

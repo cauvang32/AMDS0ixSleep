@@ -139,7 +139,9 @@ constexpr uint64_t kAmdPc6EnBit          = (1ULL << 32);
 constexpr uint16_t kDefaultCStateBase    = 0x0413U;     // +1=0x414(C2), +2=0x415(C3)
 constexpr uint16_t kDefaultPmTmrPort     = 0x0808U;
 constexpr uint32_t kPmTmrMask24          = 0x00FFFFFFU;
+constexpr uint64_t kPmTmrFreqHz          = 3579545ULL;  // 3.579545 MHz ACPI PM timer
 constexpr uint32_t kPmTmrFastSpinTicks   = 716U;        // ~200 us at 3.579545 MHz
+constexpr uint32_t kMaxTestWakeMs        = 60000U;      // Max opt-in Stage 1 self-exit timeout (60s)
 
 constexpr uint16_t kEcDataPort           = 0x0062U;
 constexpr uint16_t kEcCmdPort            = 0x0066U;
@@ -425,6 +427,8 @@ struct Config {
     bool     pc6        = true;  // amds0ix_pc6=0 disables MSR 0xC0010292 bit 32 PC6 check before CC6 halt
     bool     hpetFix    = true;  // amds0ix_hpet_fix=0 disables stopped HPET comparator standing-match clear
     bool     d3Igfx     = false; // amds0ix_d3igpu=1 opts in transitioning unbound Radeon 780M (1002:15bf) to D3hot
+    bool     d3NvidiaAudio = false; // amds0ix_d3nvaudio=1 opts in D3hot for unbound 10de:22be (01:00.1)
+    uint32_t testMs     = 0;     // amds0ix_test_ms=<1..60000> opt-in Stage 1 PM_TMR self-exit (0 = OFF)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
     uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
@@ -480,12 +484,15 @@ inline uint64_t computeFchS0i3ResidencyUs(uint32_t entryLo, uint32_t entryHi,
 /// Decide whether a driverless PCI endpoint should be transitioned to D3hot during S0ix.
 /// Excludes memory controllers, bridges/root ports, system peripherals (IOMMU),
 /// and bound displays/GPUs (unless unbound Radeon 780M opt-in is explicitly enabled).
+/// AD107 HDMI Audio (10de:22be at 01:00.1) shares a physical slot with RTX 4060 (01:00.0),
+/// so it is gated behind allowUnboundNvidiaAudio=true to avoid racing NVRM suspend.
 inline bool shouldPutUnboundPciInD3(uint32_t classCode24,
                                     uint16_t vendorId,
                                     uint16_t deviceId,
                                     bool hasClient,
                                     bool hasPmCap,
-                                    bool allowUnboundIgfx = false) {
+                                    bool allowUnboundIgfx = false,
+                                    bool allowUnboundNvidiaAudio = false) {
     if (hasClient || !hasPmCap || vendorId == 0x0000U || vendorId == 0xFFFFU) {
         return false;
     }
@@ -509,6 +516,7 @@ inline bool shouldPutUnboundPciInD3(uint32_t classCode24,
     const bool knownAmdGraphicsAudio =
         vendorId == kVendorAMDGraphics && deviceId == kDevPhoenixHdmiAudio;
     const bool knownNvidiaAudio =
+        allowUnboundNvidiaAudio &&
         vendorId == kVendorNVIDIA && deviceId == kDevNvidiaAd107Audio;
     return knownAmdDevice || knownAmdGraphicsAudio || knownNvidiaAudio;
 }
@@ -853,6 +861,66 @@ inline bool isValidTraceIndex(uint32_t idx) {
 /// Only overwrite an empty byte or our own 0xA0..0xAF trace marker.
 inline bool isSafeTraceSlotValue(uint8_t val) {
     return (val == 0x00U || (val >= 0xA0U && val <= 0xAFU));
+}
+
+/// Clamp opt-in Stage 1 self-exit timeout (amds0ix_test_ms) to [0, kMaxTestWakeMs].
+inline uint32_t clampTestWakeMs(uint32_t rawMs) {
+    return (rawMs > kMaxTestWakeMs) ? kMaxTestWakeMs : rawMs;
+}
+
+/// Check whether accumulated PM_TMR ticks reached the opt-in Stage 1 test timeout.
+/// Always returns false when testMs == 0 (bag-safe default).
+inline bool shouldTriggerTestWake(uint64_t elapsedPmTmrTicks, uint32_t testMs) {
+    if (testMs == 0U) {
+        return false;
+    }
+    const uint64_t clamped = static_cast<uint64_t>(clampTestWakeMs(testMs));
+    const uint64_t targetTicks = (clamped * kPmTmrFreqHz) / 1000ULL;
+    return elapsedPmTmrTicks >= targetTicks;
+}
+
+/// Format safe extended CMOS trace indices (0x80..0xFF) from a 128-byte read-only snapshot.
+/// Returns total number of free/trace-safe slots found across 0x80..0xFF.
+inline uint32_t formatFreeTraceSlots(const uint8_t values[128],
+                                     char *out,
+                                     size_t outSize,
+                                     uint32_t maxSlots = 8U) {
+    if (out != nullptr && outSize > 0U) {
+        out[0] = '\0';
+    }
+    if (values == nullptr) {
+        return 0U;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    uint32_t totalFree = 0U;
+    uint32_t shown = 0U;
+    size_t pos = 0U;
+    for (uint32_t i = 0U; i < 128U; ++i) {
+        if (!isSafeTraceSlotValue(values[i])) {
+            continue;
+        }
+        totalFree++;
+        if (out == nullptr || outSize < 5U || shown >= maxSlots) {
+            continue;
+        }
+        const size_t need = (shown > 0U) ? 5U : 4U;
+        if (pos + need + 1U > outSize) {
+            continue;
+        }
+        if (shown > 0U) {
+            out[pos++] = ' ';
+        }
+        const uint8_t idx = static_cast<uint8_t>(0x80U + i);
+        out[pos++] = '0';
+        out[pos++] = 'x';
+        out[pos++] = kHex[(idx >> 4) & 0x0FU];
+        out[pos++] = kHex[idx & 0x0FU];
+        shown++;
+    }
+    if (out != nullptr && outSize > 0U) {
+        out[pos < outSize ? pos : (outSize - 1U)] = '\0';
+    }
+    return totalFree;
 }
 
 inline const char *traceStageName(uint8_t stage) {

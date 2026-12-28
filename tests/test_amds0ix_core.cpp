@@ -421,7 +421,10 @@ static void testUnboundPciD3FilterAndPmcsr() {
     assert(shouldPutUnboundPciInD3(0x130000U, kVendorAMD, kDevPhoenixDummy, false, true));     // 67/68:00.0 Dummy Func
     assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMD, kDevPhoenixAzalia, false, true));    // 66:00.6 Ryzen HD Audio
     assert(shouldPutUnboundPciInD3(0x040300U, kVendorAMDGraphics, kDevPhoenixHdmiAudio, false, true)); // 66:00.1 HDMI Audio
-    assert(shouldPutUnboundPciInD3(0x040300U, kVendorNVIDIA, kDevNvidiaAd107Audio, false, true));      // 01:00.1 AD107 Audio
+    // 01:00.1 AD107 HDMI Audio shares a slot with NVRM RTX 4060 -> opt-in only!
+    assert(!shouldPutUnboundPciInD3(0x040300U, kVendorNVIDIA, kDevNvidiaAd107Audio, false, true));
+    assert(shouldPutUnboundPciInD3(0x040300U, kVendorNVIDIA, kDevNvidiaAd107Audio, false, true, false, true));
+    assert(!shouldPutUnboundPciInD3(0x040300U, kVendorNVIDIA, kDevNvidiaAd107Audio, true, true, false, true));
 
     // Radeon 780M iGPU (1002:15bf) is ONLY included when opt-in allowUnboundIgfx=true & unbound
     assert(!shouldPutUnboundPciInD3(0x030000U, kVendorAMDGraphics, kDevPhoenixIgfx, false, true, false));
@@ -452,6 +455,39 @@ static void testUnboundPciD3FilterAndPmcsr() {
     std::printf("PASS: testUnboundPciD3FilterAndPmcsr\n");
 }
 
+static void testFreeTraceSlotsAndTestWake() {
+    uint8_t cmos[128] {};
+    std::memset(cmos, 0x40U, sizeof(cmos)); // Simulate firmware-owned bytes (e.g. 0x88 == 0x40)
+    char buf[48] {};
+    assert(formatFreeTraceSlots(cmos, buf, sizeof(buf)) == 0U);
+    assert(buf[0] == '\0');
+
+    cmos[0x00] = 0x00U; // 0x80 free
+    cmos[0x08] = 0x40U; // 0x88 occupied
+    cmos[0x1C] = 0xA0U; // 0x9c own marker
+    cmos[0x7F] = 0x00U; // 0xff free
+    assert(formatFreeTraceSlots(cmos, buf, sizeof(buf), 2U) == 3U);
+    assert(std::strcmp(buf, "0x80 0x9c") == 0);
+    assert(formatFreeTraceSlots(cmos, buf, sizeof(buf), 8U) == 3U);
+    assert(std::strcmp(buf, "0x80 0x9c 0xff") == 0);
+    assert(formatFreeTraceSlots(nullptr, buf, sizeof(buf)) == 0U);
+
+    char tiny[6] {};
+    assert(formatFreeTraceSlots(cmos, tiny, sizeof(tiny), 8U) == 3U);
+    assert(std::strcmp(tiny, "0x80") == 0);
+
+    // Opt-in Stage 1 PM_TMR self-exit timeout checks
+    assert(clampTestWakeMs(0U) == 0U);
+    assert(clampTestWakeMs(3000U) == 3000U);
+    assert(clampTestWakeMs(999999U) == kMaxTestWakeMs);
+    assert(!shouldTriggerTestWake(100000000ULL, 0U)); // Disabled by default!
+    const uint64_t oneSecTicks = kPmTmrFreqHz;
+    assert(!shouldTriggerTestWake(oneSecTicks - 1ULL, 1000U));
+    assert(shouldTriggerTestWake(oneSecTicks, 1000U));
+    assert(shouldTriggerTestWake(60ULL * kPmTmrFreqHz, 999999U)); // Clamped at 60s
+    std::printf("PASS: testFreeTraceSlotsAndTestWake\n");
+}
+
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
@@ -467,6 +503,7 @@ int main() {
     testFchS0i3Residency();
     testSelectLps0DsmRevisionAndKbdBacklight();
     testUnboundPciD3FilterAndPmcsr();
+    testFreeTraceSlotsAndTestWake();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;
 }
