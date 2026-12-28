@@ -56,9 +56,14 @@ constexpr uint32_t kAmdGpioMasterOff     = 0x05FCU; // 0xFED815FC: WAKE_INT_MAST
 constexpr uint32_t kAmdGpioMasterEoiBit  = (1U << 29); // EOI_MASK
 constexpr uint32_t kAmdGpioWakeSts0Off   = 0x07F8U; // 0xFED817F8: WAKE_INT_STATUS_REG0 (Pin 0 = bit 0)
 constexpr uint32_t kAmdGpioWakeSts1Off   = 0x07FCU; // 0xFED817FC: WAKE_INT_STATUS_REG1 (Pin 54 = bit 22)
-constexpr uint32_t kAmdGpioTrigMask      = (7U << 8);  // ACTIVE_LEVEL[10:9] + LEVEL_TRIG[8]
-constexpr uint32_t kAmdGpioTrigEdgeHigh  = 0U;         // Edge, ActiveHigh (SSDT_15 Pin 0)
-constexpr uint32_t kAmdGpioTrigEdgeLow   = (1U << 9);  // Edge, ActiveLow  (SSDT_15 Pin 54)
+constexpr uint32_t kAmdGpioTrigMask      = (7U << 8);          // ACTIVE_LEVEL[10:9] + LEVEL_TRIG[8]
+constexpr uint32_t kAmdGpioTrigLevelBit  = (1U << 8);          // 0=Edge, 1=Level
+constexpr uint32_t kAmdGpioTrigActiveLow = (1U << 9);          // bits 10:9 = 01 (Active-Low)
+constexpr uint32_t kAmdGpioTrigActiveBoth= (2U << 9);          // bits 10:9 = 10 (Both edges)
+constexpr uint32_t kAmdGpioTrigEdgeHigh  = 0U;                 // Edge, ActiveHigh
+constexpr uint32_t kAmdGpioTrigEdgeLow   = kAmdGpioTrigActiveLow;                      // 0x200: Edge, ActiveLow
+constexpr uint32_t kAmdGpioTrigLevelLow  = kAmdGpioTrigLevelBit | kAmdGpioTrigActiveLow; // 0x300: Level, ActiveLow
+constexpr uint32_t kAmdGpioPinStsBit     = (1U << 16);         // PIN_STS (1 = pin currently HIGH)
 constexpr uint32_t kAmdGpioIntEnBit      = (1U << 11);
 constexpr uint32_t kAmdGpioIntMaskBit    = (1U << 12); // 1 = unmasked
 constexpr uint32_t kAmdGpioWakeS0i3Bit   = (1U << 13);
@@ -142,6 +147,15 @@ constexpr uint32_t kPmTmrMask24          = 0x00FFFFFFU;
 constexpr uint64_t kPmTmrFreqHz          = 3579545ULL;  // 3.579545 MHz ACPI PM timer
 constexpr uint32_t kPmTmrFastSpinTicks   = 716U;        // ~200 us at 3.579545 MHz
 constexpr uint32_t kMaxTestWakeMs        = 60000U;      // Max opt-in Stage 1 self-exit timeout (60s)
+constexpr uint32_t kPmSleepTypeDeepIdle  = 7U;          // IOPMSystemSleepType == Deep Idle (S0ix)
+
+// AMD MONITORX / MWAITX (CPUID Fn8000_0001_ECX[29])
+constexpr uint32_t kCpuidExtMwaitxBit    = (1U << 29);
+constexpr uint32_t kMwaitxEcxIntAndTimer = 0x03U;       // bit 0: break on IRQ (IF=0), bit 1: EBX timer
+constexpr uint32_t kMwaitxSliceMs        = 50U;         // 50 ms bounded MWAITX wait slice
+constexpr uint64_t kDefaultTscFreqHz     = 4000000000ULL;
+constexpr uint64_t kMinTscFreqHz         = 500000000ULL;
+constexpr uint64_t kMaxTscFreqHz         = 8000000000ULL;
 
 constexpr uint16_t kEcDataPort           = 0x0062U;
 constexpr uint16_t kEcCmdPort            = 0x0066U;
@@ -158,8 +172,11 @@ constexpr uint32_t kIoapicPhysBase       = 0xFEC00000U;
 constexpr uint32_t kIoapicMapSize        = 0x1000U;
 constexpr uint32_t kIoapicRegVer         = 0x01U;
 constexpr uint32_t kIoapicRedTblBase     = 0x10U;
-constexpr uint32_t kIoapicRteMaskBit     = (1U << 16);
-constexpr uint32_t kAmdGpioIrq           = 7U;          // pinctrl_amd (AMDI0030)
+constexpr uint32_t kIoapicRteMaskBit      = (1U << 16);
+constexpr uint32_t kIoapicRtePolarityLow  = (1U << 13); // 1 = Active-Low
+constexpr uint32_t kIoapicRteLevelTrig    = (1U << 15); // 1 = Level-Triggered
+constexpr uint32_t kIoapicRteLevelLowMask = kIoapicRteLevelTrig | kIoapicRtePolarityLow; // 0xA000
+constexpr uint32_t kAmdGpioIrq            = 7U;         // pinctrl_amd (AMDI0030)
 
 // Opt-in extended CMOS (ports 0x72/0x73, 0x80..0xFF) stage trace markers
 enum TraceStage : uint8_t {
@@ -332,7 +349,21 @@ struct AcpiFadtLayout {
     uint8_t  gpe1BlockLength;  // 0x5d
     uint8_t  gpe1Base;         // 0x5e
     uint8_t  cstControl;       // 0x5f
+    uint16_t c2Latency;        // 0x60
+    uint16_t c3Latency;        // 0x62
+    uint16_t flushSize;        // 0x64
+    uint16_t flushStride;      // 0x66
+    uint8_t  dutyOffset;       // 0x68
+    uint8_t  dutyWidth;        // 0x69
+    uint8_t  dayAlarm;         // 0x6a
+    uint8_t  monthAlarm;       // 0x6b
+    uint8_t  century;          // 0x6c
+    uint16_t bootFlags;        // 0x6d
+    uint8_t  reserved2;        // 0x6f
+    uint32_t flags;            // 0x70 (bit 8 = TMR_VAL_EXT / 32-bit PM_TMR)
 };
+
+constexpr uint32_t kFadtFlagTmrValExt = (1U << 8);
 
 // Mirrors Linux struct smu_metrics (0x250 = 592 bytes) populated by SMU_MSG_LOG_DUMP_DATA
 struct SmuMetricsTable {
@@ -360,6 +391,7 @@ static_assert(offsetof(AcpiFadtLayout, pmTimerBlock)    == 0x4C, "FADT pmTimerBl
 static_assert(offsetof(AcpiFadtLayout, gpe0Block)       == 0x50, "FADT gpe0Block offset mismatch");
 static_assert(offsetof(AcpiFadtLayout, pm1EventLength)  == 0x58, "FADT pm1EventLength offset mismatch");
 static_assert(offsetof(AcpiFadtLayout, gpe0BlockLength) == 0x5C, "FADT gpe0BlockLength offset mismatch");
+static_assert(offsetof(AcpiFadtLayout, flags)           == 0x70, "FADT flags offset mismatch");
 
 static_assert(sizeof(SmuMetricsTable) == kSmuMetricsSize, "SmuMetricsTable size mismatch");
 static_assert(offsetof(SmuMetricsTable, tableVersion) == 0x00, "SmuMetricsTable tableVersion mismatch");
@@ -580,9 +612,26 @@ struct AmdGpioPinUpdate {
     uint32_t restoreW1cVal = 0;
 };
 
+/// Choose AMDI0030 Pin 0 trigger/polarity without clobbering active-low boot polarity.
+/// Live FA507XV boot logs show GpioPin0Boot = 0x08150b00 (LEVEL_TRIG=1, ACTIVE_LEVEL=01,
+/// PIN_STS=1 pull-up high). Forcing EdgeHigh misses button presses (falling edge).
+inline uint32_t selectAmdGpioPin0Trigger(uint32_t origReg) {
+    if (origReg == 0xFFFFFFFFU) {
+        return kAmdGpioTrigEdgeLow;
+    }
+    const uint32_t activeLvl = origReg & (3U << 9);
+    if (activeLvl == kAmdGpioTrigActiveLow || (origReg & kAmdGpioPinStsBit) != 0U) {
+        return kAmdGpioTrigEdgeLow;
+    }
+    if (activeLvl == kAmdGpioTrigActiveBoth) {
+        return kAmdGpioTrigActiveBoth;
+    }
+    return kAmdGpioTrigEdgeHigh;
+}
+
 /// Compute AMDI0030 GPIO pin control register values to arm S0i3/IRQ wake with explicit
-/// trigger/polarity (SSDT_15 Pin 0 Edge/ActiveHigh, Pin 54 Edge/ActiveLow), and to
-/// W1C-clear any latched INT_STS/WAKE_STS bits when restoring origReg on wake.
+/// trigger/polarity (Pin 0 preserves Active-Low via selectAmdGpioPin0Trigger, Pin 54 EdgeLow),
+/// and to W1C-clear any latched INT_STS/WAKE_STS bits when restoring origReg on wake.
 inline AmdGpioPinUpdate computeAmdGpioPinWake(uint32_t origReg, uint32_t triggerBits) {
     if (origReg == 0xFFFFFFFFU) {
         return { false, origReg, origReg };
@@ -672,6 +721,22 @@ inline bool shouldPromoteFullWake(const WakeStatus &wake,
     const bool gpeWake      = (wake.gpeWake != 0U);
     const bool devIrrWake   = (!strictWake && wake.irrWake != 0U);
     return physicalGpio || physicalBtn || gpeWake || wake.tmrWake || testWake || devIrrWake;
+}
+
+/// Decide whether IOPlatformWakeAction should set IOPMrootDomain["Wake Type"] = "User"
+/// before powerChangeDone(SLEEP_STATE) evaluates darkWakeExit (xnu-12377 / Tahoe).
+/// Keeps non-Deep-Idle, already-typed, closed-lid, and RTC-only wakes dark.
+inline bool shouldPublishWakeTypeUser(uint32_t systemSleepType,
+                                      bool wakeTypeAlreadySet,
+                                      bool lidOpen,
+                                      const WakeStatus &wake,
+                                      bool testWake,
+                                      bool strictWake,
+                                      bool allowUserInput = true) {
+    if (systemSleepType != kPmSleepTypeDeepIdle || wakeTypeAlreadySet || !lidOpen) {
+        return false;
+    }
+    return shouldPromoteFullWake(wake, testWake, strictWake, allowUserInput);
 }
 
 namespace detail {
@@ -794,12 +859,19 @@ struct IoapicRteUpdate {
 
 /// Compute unmasked IOAPIC redirection table entry routed to BSP when physical
 /// destination mode is used. Refuses unallocated/exception vectors (< 0x20 or >= 0xF0).
-inline IoapicRteUpdate computeWakeIoapicRte(uint32_t origLo, uint32_t origHi, uint8_t bspApicId) {
+/// When forceLevelLow=true (AMDI0030 IRQ 7), also enforces Level-Triggered + Active-Low (0xA000).
+inline IoapicRteUpdate computeWakeIoapicRte(uint32_t origLo,
+                                            uint32_t origHi,
+                                            uint8_t bspApicId,
+                                            bool forceLevelLow = false) {
     const uint32_t vector = origLo & 0xFFU;
     if (vector < 0x20U || vector >= 0xF0U) {
         return { false, origLo, origHi };
     }
-    const uint32_t newLo = origLo & ~kIoapicRteMaskBit;
+    uint32_t newLo = origLo & ~kIoapicRteMaskBit;
+    if (forceLevelLow) {
+        newLo |= kIoapicRteLevelLowMask;
+    }
     uint32_t newHi = origHi;
     if (((origLo >> 11) & 1U) == 0U) {
         newHi = (origHi & 0x00FFFFFFU) | (static_cast<uint32_t>(bspApicId) << 24);
@@ -895,6 +967,25 @@ inline bool shouldTriggerTestWake(uint64_t elapsedPmTmrTicks, uint32_t testMs) {
     const uint64_t clamped = static_cast<uint64_t>(clampTestWakeMs(testMs));
     const uint64_t targetTicks = (clamped * kPmTmrFreqHz) / 1000ULL;
     return elapsedPmTmrTicks >= targetTicks;
+}
+
+/// Clamp calibrated TSC frequency into sane x86-64 bounds [500 MHz, 8 GHz].
+inline uint64_t clampTscFreqHz(uint64_t hz) {
+    if (hz < kMinTscFreqHz || hz > kMaxTscFreqHz) {
+        return kDefaultTscFreqHz;
+    }
+    return hz;
+}
+
+/// Compute AMD MWAITX EBX software timer value (in P0 TSC cycles) for a bounded wait slice.
+inline uint32_t computeMwaitxSliceEbx(uint64_t tscFreqHz, uint32_t sliceMs) {
+    const uint64_t hz = clampTscFreqHz(tscFreqHz);
+    const uint64_t ms = (sliceMs == 0U) ? 1U : static_cast<uint64_t>(sliceMs);
+    const uint64_t cycles = (hz / 1000ULL) * ms;
+    if (cycles == 0ULL) {
+        return 1U;
+    }
+    return (cycles > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(cycles);
 }
 
 /// Format safe extended CMOS trace indices (0x80..0xFF) from a 128-byte read-only snapshot.

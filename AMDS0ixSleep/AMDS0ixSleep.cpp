@@ -127,6 +127,20 @@ static inline void doMwait(uint32_t hintEax, uint32_t ecxExt) {
     __asm__ volatile("mwait" :: "a"(hintEax), "c"(ecxExt));
 }
 
+static inline uint64_t rdtsc64() {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+static inline void doMonitorX(const void *addr) {
+    __asm__ volatile(".byte 0x0f, 0x01, 0xfa" :: "a"(addr), "c"(0U), "d"(0U) : "memory");
+}
+
+static inline void doMwaitX(uint32_t hintEax, uint32_t ecxExt, uint32_t timeoutEbx) {
+    __asm__ volatile(".byte 0x0f, 0x01, 0xfb" :: "a"(hintEax), "b"(timeoutEbx), "c"(ecxExt) : "memory");
+}
+
 // -----------------------------------------------------------------------------
 // Global State (populated before sleep; safe with IF=0 during _pmCPUHalt)
 // -----------------------------------------------------------------------------
@@ -202,13 +216,16 @@ static uint32_t              gMsftRev  = 0;
 static uint32_t              gAmdMask  = 0;
 static uint32_t              gAmdRev   = 0;
 
-// ASUS ATKD (Keyboard Backlight) & AMDI0030 GPIO ACPI Devices
+// ASUS ATKD (Keyboard Backlight), AMDI0030 GPIO & LID0 ACPI Devices
 static IOACPIPlatformDevice *gAtkdDev        = nullptr;
 static IOACPIPlatformDevice *gGpioDev        = nullptr;
+static IOACPIPlatformDevice *gLidDev         = nullptr;
 static bool                  gKbdBlSaved     = false;
 static bool                  gKbdBlTurnedOff = false;
 static uint32_t              gKbdBlDstsRaw   = 0;
 static uint32_t              gSavedKbdBlLevel = 0;
+static bool                  gWakeTypePublished = false;
+static bool                  gLastLidOpen       = true;
 
 // AMD PMC Mailbox MMIO & SMU S0i3 DRAM Metrics Mapping
 static IOMemoryMap      *gPmcMap            = nullptr;
@@ -284,6 +301,9 @@ struct LastSleepSummary {
     uint8_t    bspApicId             = 0;
     WakeStatus wake                  = {};
     bool       testWake              = false;
+    bool       mwaitxUsed            = false;
+    bool       wakeTypePublished     = false;
+    bool       lidOpenOnWake         = true;
     bool       spinAbort             = false;
     bool       lps0ViaPlatformAction = false;
     bool       valid                 = false;
@@ -302,9 +322,12 @@ static IOMemoryMap      *gIoapicMap     = nullptr;
 static volatile uint8_t *gIoapicVa      = nullptr;
 static uint32_t          gIoapicMaxRedir = 0;
 
-// CPU C-state & MWAIT Capabilities
-static uint16_t gCStateBase = kDefaultCStateBase;
-static bool     gMwaitIbe   = false;
+// CPU C-state & MWAIT/MWAITX Capabilities
+static uint16_t gCStateBase    = kDefaultCStateBase;
+static bool     gMwaitIbe      = false;
+static bool     gMwaitxAvail   = false;
+static bool     gTscCalibrated = false;
+static uint64_t gTscFreqHz     = kDefaultTscFreqHz;
 
 // Deferred init & post-wake telemetry / FullWake promotion threads
 static thread_call_t gInitCall     = nullptr;
@@ -557,6 +580,51 @@ static IOACPIPlatformDevice *findAmdGpioDevice() {
     static const char *const kGpioIds[]   = { "AMDI0030", "AMD0030" };
     static const char *const kGpioNames[] = { "GPIO" };
     return findAcpiDeviceByIds(kGpioIds, arrsize(kGpioIds), kGpioNames, arrsize(kGpioNames));
+}
+
+static IOACPIPlatformDevice *findLidDevice() {
+    static const char *const kLidIds[]   = { "PNP0C0D" };
+    static const char *const kLidNames[] = { "LID0", "LID", "LID_" };
+    return findAcpiDeviceByIds(kLidIds, arrsize(kLidIds), kLidNames, arrsize(kLidNames));
+}
+
+static bool evalLidOpen() {
+    if (gLidDev == nullptr) {
+        return true;
+    }
+    OSObject *result = nullptr;
+    bool open = true;
+    if (gLidDev->evaluateObject("_LID", &result, nullptr, 0, 0) == kIOReturnSuccess &&
+        result != nullptr) {
+        if (OSNumber *num = OSDynamicCast(OSNumber, result)) {
+            open = (num->unsigned32BitValue() != 0U);
+        }
+        result->release();
+    } else if (result != nullptr) {
+        result->release();
+    }
+    return open;
+}
+
+static uint64_t calibrateTscFreqHz() {
+    const uint16_t pmTmr = (gFadt != nullptr && gFadt->pmTimerBlock != 0U && gFadt->pmTimerBlock < 0x10000U)
+        ? static_cast<uint16_t>(gFadt->pmTimerBlock)
+        : kDefaultPmTmrPort;
+    const uint32_t t0 = ioIn32(pmTmr) & kPmTmrMask24;
+    const uint64_t r0 = rdtsc64();
+    uint32_t dt = 0U;
+    for (uint32_t i = 0U; i < 200000U; ++i) {
+        dt = (ioIn32(pmTmr) - t0) & kPmTmrMask24;
+        if (dt >= 3580U) { // ~1 ms at 3.579545 MHz
+            break;
+        }
+    }
+    const uint64_t r1 = rdtsc64();
+    if (dt < 1000U || r1 <= r0) {
+        return kDefaultTscFreqHz;
+    }
+    const uint64_t hz = ((r1 - r0) * kPmTmrFreqHz) / static_cast<uint64_t>(dt);
+    return clampTscFreqHz(hz);
 }
 
 static IOACPIPlatformDevice *findAtkdDevice() {
@@ -919,6 +987,9 @@ static void ensureCpuAndLapicInitOnce() {
         uint32_t a = 0, b = 0, c = 0, d = 0;
         cpuid4(5, &a, &b, &c, &d);
         gMwaitIbe = ((c & 0x2U) != 0);
+
+        cpuid4(0x80000001U, &a, &b, &c, &d);
+        gMwaitxAvail = ((c & kCpuidExtMwaitxBit) != 0U);
     }
 
     const uint64_t apicBase = rdmsr64(kMsrApicBase);
@@ -1015,6 +1086,15 @@ static bool initHardwareStep() {
         gAtkdDev = findAtkdDevice();
     }
 
+    if (gLidDev == nullptr) {
+        gLidDev = findLidDevice();
+    }
+
+    if (gMwaitxAvail && !gTscCalibrated) {
+        gTscFreqHz = calibrateTscFreqHz();
+        gTscCalibrated = true;
+    }
+
     if (!gCfg.noPmc && gPmcVa == nullptr) {
         initPmcMailbox();
     }
@@ -1067,20 +1147,25 @@ static bool initHardwareStep() {
     const bool complete = prerequisitesReady && telOk;
 
     if (complete || gInitAttempts == 0U) {
-        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d x2apic=%d pmReg=%d apC3=%d haltOff=0x%x ioapic=%d fch=%d hpet=%d amdGpio=%d(p0=0x%08x,p54=0x%08x) atkd=%d pmc=%d metrics=%d pep=%s actions=%d d3Unbound=%d d3Igfx=%d d3NvAudio=%d rtcWake=%d strictWake=%d gpioWake=%d tmrWake=%d testMs=%u",
+        const uint32_t fadtFlags = (gFadt != nullptr) ? gFadt->flags : 0U;
+        const bool pmTmr32 = ((fadtFlags & kFadtFlagTmrValExt) != 0U);
+        SYSLOG("amds0ix", "hw init step (attempt=%u complete=%d): cstate=0x%x mode=%u mwait_ibe=%d mwaitx=%d tscMhz=%llu x2apic=%d pmReg=%d apC3=%d haltOff=0x%x ioapic=%d fch=%d hpet=%d amdGpio=%d(p0=0x%08x,p54=0x%08x) lid=%d atkd=%d pmc=%d metrics=%d pep=%s actions=%d d3Unbound=%d d3Igfx=%d d3NvAudio=%d rtcWake=%d strictWake=%d gpioWake=%d tmrWake=%d tmr32=%d testMs=%u",
                gInitAttempts + 1U, complete ? 1 : 0, gCStateBase, static_cast<unsigned>(gCfg.mode),
-               gMwaitIbe ? 1 : 0, gX2apic ? 1 : 0, gPmRegistered ? 1 : 0, gCfg.apC3 ? 1 : 0, gCpuHaltStateOff,
+               gMwaitIbe ? 1 : 0, gMwaitxAvail ? 1 : 0,
+               static_cast<unsigned long long>(gTscFreqHz / 1000000ULL),
+               gX2apic ? 1 : 0, gPmRegistered ? 1 : 0, gCfg.apC3 ? 1 : 0, gCpuHaltStateOff,
                (gIoapicVa != nullptr) ? 1 : 0,
                (gFchSscVa != nullptr) ? 1 : 0,
                (gHpetVa != nullptr) ? 1 : 0,
                gAmdGpioPresent ? 1 : 0, gGpioPin0Boot, gGpioPin54Boot,
+               (gLidDev != nullptr) ? 1 : 0,
                (gAtkdDev != nullptr) ? 1 : 0,
                (gPmcVa != nullptr) ? 1 : 0, (gSmuMetricsVa != nullptr) ? 1 : 0,
                gPepDev != nullptr ? gPepDev->getName() : "none",
                gPlatformActionsRegistered ? 1 : 0,
                gCfg.d3Unbound ? 1 : 0, gCfg.d3Igfx ? 1 : 0, gCfg.d3NvidiaAudio ? 1 : 0,
                gCfg.rtcWake ? 1 : 0, gCfg.strictWake ? 1 : 0, gCfg.gpioWake ? 1 : 0,
-               gCfg.tmrWake ? 1 : 0, gCfg.testMs);
+               gCfg.tmrWake ? 1 : 0, pmTmr32 ? 1 : 0, gCfg.testMs);
     }
 
     __atomic_store_n(&gInitBusy, 0, __ATOMIC_RELEASE);
@@ -1310,6 +1395,11 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetBool(dict, "AcpiRouted", gAcpiRouted);
     dictSetBool(dict, "PlatformActionsRegistered", gPlatformActionsRegistered);
     dictSetBool(dict, "FadtResolved", (gFadt != nullptr));
+    const uint32_t fadtFlags = (gFadt != nullptr) ? gFadt->flags : 0U;
+    dictSetU64(dict, "FadtFlags", fadtFlags, 32);
+    dictSetBool(dict, "PmTmr32Bit", ((fadtFlags & kFadtFlagTmrValExt) != 0U));
+    dictSetBool(dict, "LidFound", (gLidDev != nullptr));
+    dictSetBool(dict, "WakeTypeSet", gWakeTypePublished);
     dictSetBool(dict, "IoapicMapped", (gIoapicVa != nullptr));
     dictSetBool(dict, "FchSscMapped", (gFchSscVa != nullptr));
     dictSetBool(dict, "HpetMapped", (gHpetVa != nullptr));
@@ -1359,6 +1449,8 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetU64(dict, "AmdRev", gAmdRev, 32);
     dictSetU64(dict, "CStateBase", gCStateBase, 16);
     dictSetBool(dict, "MwaitIbe", gMwaitIbe);
+    dictSetBool(dict, "MwaitxAvail", gMwaitxAvail);
+    dictSetU64(dict, "TscFreqHz", gTscFreqHz, 64);
     dictSetBool(dict, "X2Apic", gX2apic);
     dictSetBool(dict, "GpioWake", gCfg.gpioWake);
     dictSetBool(dict, "RtcWake", gCfg.rtcWake);
@@ -1420,8 +1512,9 @@ static void publishSleepTelemetry() {
         blockerCount = formatSmuBlockers(gLastMetrics, gActiveConstraints, blockerBuf, sizeof(blockerBuf));
     }
 
+    const bool pmTmr32 = (gFadt != nullptr && ((gFadt->flags & kFadtFlagTmrValExt) != 0U));
     SYSLOG("amds0ix",
-           "wake1: s0i3=%u s0i3Us=%llu fchUs=%llu idle=(0x%08x->0x%08x) iters=%u spin=%d test=%d",
+           "wake1: s0i3=%u s0i3Us=%llu fchUs=%llu idle=(0x%08x->0x%08x) iters=%u spin=%d test=%d mwx=%d tmr32=%d",
            gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
            gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
            static_cast<unsigned long long>(gLastSummary.fchS0i3ResidencyUs),
@@ -1429,7 +1522,9 @@ static void publishSleepTelemetry() {
            gLastSummary.idlemaskAfter,
            gLastSummary.iters,
            gLastSummary.spinAbort ? 1 : 0,
-           gLastSummary.testWake ? 1 : 0);
+           gLastSummary.testWake ? 1 : 0,
+           gLastSummary.mwaitxUsed ? 1 : 0,
+           pmTmr32 ? 1 : 0);
     SYSLOG("amds0ix",
            "wake2: pm1=0x%04x gpe=0x%08x gpio=0x%08x irr=0x%08x tmr=%d apC3=%u apH=%u apW=%u d3=%u",
            gLastSummary.wake.pm1Wake,
@@ -1442,7 +1537,7 @@ static void publishSleepTelemetry() {
            __atomic_load_n(&gApWakes, __ATOMIC_ACQUIRE),
            gLastSummary.d3UnboundCount);
     SYSLOG("amds0ix",
-           "wake3: dsm=(pa=%d,en=0x%x,ex=0x%x) ec=(0x%02x,%u,0x%02x) ui=%u blk(%u)=[%s]",
+           "wake3: dsm=(pa=%d,en=0x%x,ex=0x%x) ec=(0x%02x,%u,0x%02x) ui=%u wt=%d lid=%d blk(%u)=[%s]",
            gLastSummary.lps0ViaPlatformAction ? 1 : 0,
            gLastSummary.lps0EnterOkMask,
            gLastSummary.lps0ExitOkMask,
@@ -1450,8 +1545,20 @@ static void publishSleepTelemetry() {
            gLastSummary.ecDrainedCount,
            gLastSummary.ecLastQuery,
            gUserInputCalls,
+           gLastSummary.wakeTypePublished ? 1 : 0,
+           gLastSummary.lidOpenOnWake ? 1 : 0,
            blockerCount,
            blockerBuf[0] != '\0' ? blockerBuf : "none");
+    SYSLOG("amds0ix",
+           "wake4: sci=(0x%x->0x%x) g7=(0x%x->0x%x) p0=(0x%x->0x%x) p54=(0x%x->0x%x)",
+           gLastSummary.sciRteBefore,
+           gLastSummary.sciRteDuring,
+           gLastSummary.gpioRteBefore,
+           gLastSummary.gpioRteDuring,
+           gLastSummary.gpioPin0Before,
+           gLastSummary.gpioPin0During,
+           gLastSummary.gpioPin54Before,
+           gLastSummary.gpioPin54During);
 
     if (gHasLastMetrics && gLastMetrics.s0i3LastEntryStatus == 0U) {
         SYSLOG("amds0ix",
@@ -1517,6 +1624,9 @@ static void publishSleepTelemetry() {
     dictSetU64(dict, "LastWakeIrr", gLastSummary.wake.irrWake, 32);
     dictSetBool(dict, "LastWakeTmr", gLastSummary.wake.tmrWake);
     dictSetBool(dict, "LastTestWake", gLastSummary.testWake);
+    dictSetBool(dict, "MwaitxUsed", gLastSummary.mwaitxUsed);
+    dictSetBool(dict, "LastWakeTypePublished", gLastSummary.wakeTypePublished);
+    dictSetBool(dict, "LidOpenOnWake", gLastSummary.lidOpenOnWake);
     dictSetU64(dict, "LastSleepIters", gLastSummary.iters, 32);
     dictSetU64(dict, "LastPmTmrTicks", gLastSummary.pmTmrTicks, 32);
     dictSetBool(dict, "LastSpinAbort", gLastSummary.spinAbort);
@@ -1532,7 +1642,7 @@ static void publishSleepTelemetry() {
 }
 
 static void promoteFullWakeIfNeeded() {
-    if (!gLastSummary.valid ||
+    if (!gLastSummary.valid || gWakeTypePublished || !gLastLidOpen ||
         !shouldPromoteFullWake(gLastSummary.wake, gLastSummary.testWake,
                                gCfg.strictWake, gCfg.userInput)) {
         return;
@@ -1541,6 +1651,40 @@ static void promoteFullWakeIfNeeded() {
         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
             gUserInputCalls++;
             gFnReportUserInput(rd);
+        }
+    }
+}
+
+static void publishWakeTypeUserIfNeeded() {
+    gWakeTypePublished = false;
+    const bool lidOpen = evalLidOpen();
+    gLastLidOpen = lidOpen;
+    gLastSummary.lidOpenOnWake = lidOpen;
+    gLastSummary.wakeTypePublished = false;
+
+    if (!gLastSummary.valid) {
+        return;
+    }
+    IOPMrootDomain *rootDomain = IOService::getPMRootDomain();
+    if (rootDomain == nullptr) {
+        return;
+    }
+    uint32_t sleepType = 0U;
+    if (OSNumber *stNum = OSDynamicCast(OSNumber, rootDomain->getProperty("IOPMSystemSleepType"))) {
+        sleepType = stNum->unsigned32BitValue();
+    }
+    bool wakeTypeAlreadySet = false;
+    if (OSString *wtStr = OSDynamicCast(OSString, rootDomain->getProperty("Wake Type"))) {
+        wakeTypeAlreadySet = (wtStr->getLength() > 0U);
+    }
+    if (shouldPublishWakeTypeUser(sleepType, wakeTypeAlreadySet, lidOpen,
+                                  gLastSummary.wake, gLastSummary.testWake,
+                                  gCfg.strictWake, gCfg.userInput)) {
+        if (OSString *userStr = OSString::withCString("User")) {
+            rootDomain->setProperty("Wake Type", userStr);
+            userStr->release();
+            gWakeTypePublished = true;
+            gLastSummary.wakeTypePublished = true;
         }
     }
 }
@@ -1566,10 +1710,12 @@ static void deferredFullWakeCallback(thread_call_param_t, thread_call_param_t) {
 static void scheduleTelemetryPublish() {
     if (gPublishCall != nullptr) {
         uint64_t deadline = 0;
-        clock_interval_to_deadline(600, kMillisecondScale, &deadline);
+        clock_interval_to_deadline(100, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gPublishCall, deadline);
     }
     if (gFullWakeCall != nullptr &&
+        !gWakeTypePublished &&
+        gLastLidOpen &&
         gLastSummary.valid &&
         shouldPromoteFullWake(gLastSummary.wake, gLastSummary.testWake,
                               gCfg.strictWake, gCfg.userInput)) {
@@ -1869,7 +2015,7 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
             }
             if (gCfg.gpioWake && sciIrq != kAmdGpioIrq && kAmdGpioIrq <= maxRedir) {
                 ioapicReadRte(kAmdGpioIrq, &gpioOrigLo, &gpioOrigHi);
-                const IoapicRteUpdate gpioUpd = computeWakeIoapicRte(gpioOrigLo, gpioOrigHi, bspApicId);
+                const IoapicRteUpdate gpioUpd = computeWakeIoapicRte(gpioOrigLo, gpioOrigHi, bspApicId, true);
                 if (gpioUpd.valid) {
                     gpioDuringLo = gpioUpd.newLo;
                     if (gpioUpd.newLo != gpioOrigLo || gpioUpd.newHi != gpioOrigHi) {
@@ -1895,7 +2041,7 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
         gpioWakeSts0Before = fchRead32(kAmdGpioWakeSts0Off);
         gpioWakeSts1Before = fchRead32(kAmdGpioWakeSts1Off);
         gpioPin0Orig = fchRead32(kAmdGpioPin0Off);
-        pin0Upd = computeAmdGpioPinWake(gpioPin0Orig, kAmdGpioTrigEdgeHigh);
+        pin0Upd = computeAmdGpioPinWake(gpioPin0Orig, selectAmdGpioPin0Trigger(gpioPin0Orig));
         if (pin0Upd.valid) {
             fchWrite32(kAmdGpioPin0Off, pin0Upd.armVal);
             gpioPin0During = fchRead32(kAmdGpioPin0Off);
@@ -1935,6 +2081,8 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
 
     WakeStatus wake {};
     bool testWake = false;
+    bool mwaitxUsed = false;
+    const uint32_t mwaitxSliceEbx = computeMwaitxSliceEbx(gTscFreqHz, kMwaitxSliceMs);
     uint32_t iters = 0;
     uint64_t elapsedTicks = 0ULL;
     IdleEscalationState esc(gCfg.mode, gMwaitIbe);
@@ -1965,7 +2113,12 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
 
         const uint32_t t0 = ioIn32(pmTmr) & kPmTmrMask24;
 
-        if (esc.mode == IdleMode::Mwait && gMwaitIbe) {
+        if (gCfg.testMs > 0U && gMwaitxAvail) {
+            // Bounded AMD MWAITX timed wait (ECX=0x3): self-wakes amds0ix_test_ms with zero TMR_EN/IOAPIC dependency
+            mwaitxUsed = true;
+            doMonitorX(const_cast<const uint32_t *>(&gMwaitLine));
+            doMwaitX(0x00U, kMwaitxEcxIntAndTimer, mwaitxSliceEbx);
+        } else if (esc.mode == IdleMode::Mwait && gMwaitIbe) {
             doMonitor(const_cast<const uint32_t *>(&gMwaitLine));
             doMwait(0x00U, 0x01U); // Break on interrupt even with IF=0
         } else if (esc.mode == IdleMode::C2) {
@@ -2094,6 +2247,9 @@ static void runBspS0ixHalt(bool viaPmDispatch) {
     gLastSummary.lps0ViaPlatformAction = __atomic_load_n(&gLps0EnteredInSleepAction, __ATOMIC_ACQUIRE);
     gLastSummary.wake                  = wake;
     gLastSummary.testWake              = testWake;
+    gLastSummary.mwaitxUsed            = mwaitxUsed;
+    gLastSummary.wakeTypePublished     = false;
+    gLastSummary.lidOpenOnWake         = true;
     gLastSummary.spinAbort             = esc.abortedSpin;
     gLastSummary.valid                 = true;
 }
@@ -2360,6 +2516,8 @@ static void onPlatformSleepAction() {
     gLastSummary.valid = false;
     gHasLastMetrics    = false;
     gLps0ExitOkMask    = 0U;
+    gWakeTypePublished = false;
+    gLastLidOpen       = true;
     __atomic_store_n(&gLps0EnteredInSleepAction, false, __ATOMIC_RELEASE);
 
     suspendKbdBacklightIfOn();
@@ -2377,8 +2535,10 @@ static void finishS0ixWakeActions() {
     restoreUnboundPciD3();
     restoreKbdBacklightIfSaved();
     gLastSummary.lps0ExitOkMask = gLps0ExitOkMask;
-    // Defer GPIO _EVT and reportUserInput() until after IOPlatformWakeAction returns
-    // and IOPMrootDomain transitions into DarkWake (with IODisplayWrangler awake).
+    // Set IOPMrootDomain["Wake Type"] = "User" synchronously BEFORE powerChangeDone(SLEEP_STATE)
+    // evaluates darkWakeExit on xnu-12377 (Tahoe), avoiding the DarkWake black-screen detour.
+    publishWakeTypeUserIfNeeded();
+    // Publish telemetry quickly (+100 ms) so even fast power cuts preserve full diagnostics.
     scheduleTelemetryPublish();
 }
 
@@ -2413,6 +2573,8 @@ static void hookSleepPlatform(void *self) {
         gLastSummary.valid = false;
         gHasLastMetrics    = false;
         gLps0ExitOkMask    = 0U;
+        gWakeTypePublished = false;
+        gLastLidOpen       = true;
         suspendKbdBacklightIfOn();
         clearStoppedHpetMatches();
         enterUnboundPciD3();
@@ -2604,9 +2766,10 @@ static void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
     const mach_vm_address_t fadtAddr = patcher.solveSymbol(index, "_AcpiGbl_FADT", address, size);
     if (fadtAddr != 0) {
         gFadt = reinterpret_cast<const AcpiFadtLayout *>(fadtAddr);
-        SYSLOG("amds0ix", "FADT sci=%u pm1a=0x%x tmr=0x%x gpe0=0x%x",
+        SYSLOG("amds0ix", "FADT sci=%u pm1a=0x%x tmr=0x%x gpe0=0x%x flags=0x%x tmr32=%d",
                gFadt->sciInterrupt, gFadt->pm1aEventBlock,
-               gFadt->pmTimerBlock, gFadt->gpe0Block);
+               gFadt->pmTimerBlock, gFadt->gpe0Block,
+               gFadt->flags, ((gFadt->flags & kFadtFlagTmrValExt) != 0U) ? 1 : 0);
     } else {
         SYSLOG("amds0ix", "warning: _AcpiGbl_FADT not resolved (%d)", patcher.getError());
         patcher.clearError();

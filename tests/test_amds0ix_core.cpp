@@ -8,7 +8,7 @@
 using namespace AMDS0ix;
 
 static void testFadtAndSmuMetricsOffsets() {
-    static_assert(sizeof(AcpiFadtLayout) == 0x60, "FADT slice size");
+    static_assert(sizeof(AcpiFadtLayout) == 0x74, "FADT slice size");
     assert(offsetof(AcpiFadtLayout, sciInterrupt) == 0x2E);
     assert(offsetof(AcpiFadtLayout, pm1aEventBlock) == 0x38);
     assert(offsetof(AcpiFadtLayout, pm1bEventBlock) == 0x3C);
@@ -16,6 +16,8 @@ static void testFadtAndSmuMetricsOffsets() {
     assert(offsetof(AcpiFadtLayout, gpe0Block) == 0x50);
     assert(offsetof(AcpiFadtLayout, pm1EventLength) == 0x58);
     assert(offsetof(AcpiFadtLayout, gpe0BlockLength) == 0x5C);
+    assert(offsetof(AcpiFadtLayout, flags) == 0x70);
+    assert(kFadtFlagTmrValExt == (1U << 8));
 
     static_assert(sizeof(SmuMetricsTable) == 0x250, "SmuMetricsTable size");
     assert(offsetof(SmuMetricsTable, tableVersion) == 0x00);
@@ -171,9 +173,22 @@ static void testIrrDeltaAndBagSafeWakeEval() {
     assert(pin0.valid);
     assert((pin0.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
     assert((pin0.armVal & kAmdGpioStsMask) == kAmdGpioStsMask);
-    assert((pin0.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeHigh); // Forced Edge, ActiveHigh per SSDT_15
+    assert((pin0.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeHigh); // Caller-selected trigger honored
     assert((pin0.armVal & 0x00040000U) == 0x00040000U);              // Pull/debounce preserved
     assert(pin0.restoreW1cVal == (origPin0 | kAmdGpioStsMask));       // W1C clears latched status on restore
+
+    // FA507XV live boot Pin 0 = 0x08150b00 (Level, Active-Low, PIN_STS=1 pull-up high)
+    assert(selectAmdGpioPin0Trigger(0x08150b00U) == kAmdGpioTrigEdgeLow);
+    assert(selectAmdGpioPin0Trigger(0x00010000U) == kAmdGpioTrigEdgeLow); // PIN_STS=1 idles high
+    assert(selectAmdGpioPin0Trigger(0x00000400U) == kAmdGpioTrigActiveBoth);
+    assert(selectAmdGpioPin0Trigger(0x00000000U) == kAmdGpioTrigEdgeHigh);
+    assert(selectAmdGpioPin0Trigger(0xFFFFFFFFU) == kAmdGpioTrigEdgeLow);
+    const AmdGpioPinUpdate pin0Fa = computeAmdGpioPinWake(0x08150b00U, selectAmdGpioPin0Trigger(0x08150b00U));
+    assert(pin0Fa.valid);
+    assert((pin0Fa.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeLow);
+    assert((pin0Fa.armVal & kAmdGpioWakeArmBits) == kAmdGpioWakeArmBits);
+    assert((pin0Fa.armVal & kAmdGpioStsMask) == kAmdGpioStsMask);
+    assert(pin0Fa.restoreW1cVal == (0x08150b00U | kAmdGpioStsMask));
 
     const uint32_t origPin54 = 0x00000000U;
     const AmdGpioPinUpdate pin54 = computeAmdGpioPinWake(origPin54, kAmdGpioTrigEdgeLow);
@@ -290,6 +305,16 @@ static void testWakeIoapicRteAndCmosTrace() {
     assert(updLog.valid);
     assert((updLog.newLo & kIoapicRteMaskBit) == 0U);
     assert(updLog.newHi == origLogHi);
+
+    // AMDI0030 IRQ 7 left at AppleAPIC reset default 0x00010047 (Edge/Active-High, masked)
+    // forceLevelLow=true must unmask AND set Level-Triggered + Active-Low (0xA000)
+    const IoapicRteUpdate updGpio7 = computeWakeIoapicRte(0x00010047U, (0x02U << 24), 0x00U, true);
+    assert(updGpio7.valid);
+    assert(updGpio7.newLo == 0x0000A047U);
+    assert((updGpio7.newHi >> 24) == 0x00U);
+    // forceLevelLow=false preserves original trigger/polarity (e.g. SCI or edge IRQ)
+    const IoapicRteUpdate updEdge = computeWakeIoapicRte(0x00010047U, 0U, 0x00U, false);
+    assert(updEdge.valid && updEdge.newLo == 0x00000047U);
 
     // Extended CMOS trace index & value safety guards
     assert(!isValidTraceIndex(0x00U));
@@ -485,6 +510,15 @@ static void testFreeTraceSlotsAndTestWake() {
     assert(!shouldTriggerTestWake(oneSecTicks - 1ULL, 1000U));
     assert(shouldTriggerTestWake(oneSecTicks, 1000U));
     assert(shouldTriggerTestWake(60ULL * kPmTmrFreqHz, 999999U)); // Clamped at 60s
+
+    // AMD MWAITX EBX timer slice math (P0 TSC cycles)
+    assert(clampTscFreqHz(0ULL) == kDefaultTscFreqHz);
+    assert(clampTscFreqHz(100000000ULL) == kDefaultTscFreqHz);
+    assert(clampTscFreqHz(99999999999ULL) == kDefaultTscFreqHz);
+    assert(clampTscFreqHz(3992000000ULL) == 3992000000ULL);
+    assert(computeMwaitxSliceEbx(4000000000ULL, 50U) == 200000000U);
+    assert(computeMwaitxSliceEbx(4000000000ULL, 0U) == 4000000U);
+    assert(computeMwaitxSliceEbx(8000000000ULL, 1000U) == 0xFFFFFFFFU); // Saturated cleanly
     std::printf("PASS: testFreeTraceSlotsAndTestWake\n");
 }
 
@@ -514,6 +548,15 @@ static void testShouldPromoteFullWake() {
     irr.irrWake = 0x55000001U;
     assert(shouldPromoteFullWake(irr, false, false, true));  // non-strict promotes
     assert(!shouldPromoteFullWake(irr, false, true, true));  // strictWake blocks IRR promotion
+
+    // Tahoe IOPlatformWakeAction synchronous IOPMrootDomain["Wake Type"] = "User" gate
+    assert(shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, true, none, true, false, true));
+    assert(shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, true, irr, false, false, true));
+    assert(!shouldPublishWakeTypeUser(3U, false, true, pwrBtn, false, false, true));   // non-Deep-Idle
+    assert(!shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, true, true, pwrBtn, false, false, true)); // already set
+    assert(!shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, false, pwrBtn, false, false, true)); // lid closed
+    assert(!shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, true, rtcOnly, false, false, true)); // RTC stays dark
+    assert(!shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, true, pwrBtn, false, false, false)); // userinput=0
     std::printf("PASS: testShouldPromoteFullWake\n");
 }
 

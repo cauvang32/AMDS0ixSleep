@@ -6,7 +6,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.6.3`)
+## Components & Features (`v1.6.4`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
@@ -16,8 +16,13 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.3 — Lilu Plugin)**
-   - **What's New in `v1.6.3` (Deferred `DarkWake → FullWake` Promotion & Split Wake Logs):**
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.4 — Lilu Plugin)**
+   - **What's New in `v1.6.4` (Direct `FullWake`, Native Zen `MWAITX` Self-Wake & `AMDI0030` Polarity/IOAPIC Fix):**
+     - **Synchronous `"Wake Type" = "User"` in `IOPlatformWakeAction` (`xnu-12377` / Tahoe):** Decompressed `01b7` showed `reportUserInput()` ran too late and macOS stayed in `DarkWake` (`user:0 dark:1`). `v1.6.4` checks `IOPMSystemSleepType == 7` (Deep Idle), live `PNP0C0D._LID` state, and unset `"Wake Type"` right inside `onPlatformWakeAction()` — before `IOPMrootDomain::powerChangeDone(SLEEP_STATE)` evaluates `darkWakeExit` — promoting directly to `FullWake` (display ON) while keeping closed-lid and RTC-only wakes dark. (`reportUserInput()` remains as a fallback when `Wake Type` was not published; `amds0ix_userinput=0` isolates both.)
+     - **Native AMD `MONITORX`/`MWAITX` (`ECX = 0x3`) Self-Waking Stage 1 Timer + `FADT.Flags` (`TMR_VAL_EXT`):** Detects `CPUID 0x80000001 ECX[29]` and calibrates P0 TSC frequency against `PM_TMR` so opt-in `amds0ix_test_ms` sleeps in 50 ms `MWAITX` timed slices and self-exits reliably with **zero dependency on `PM1_EN.TMR_EN` or IOAPIC**. Extends `AcpiFadtLayout` to offset `0x70` (`flags`) and publishes `PmTmr32Bit`, `FadtFlags`, `MwaitxAvail`, `TscFreqHz`, and `MwaitxUsed`. (`amds0ix_test_ms` stays strictly `0` = OFF by default for bag safety.)
+     - **`AMDI0030` Pin 0 Active-Low Polarity + IOAPIC IRQ 7 Level/Active-Low (`0xA000`):** Preserves Active-Low polarity (`EdgeLow`, `0x200`) instead of clobbering FA507XV's live `GpioPin0Boot = 0x08150b00` (`Level/Active-Low`, `PIN_STS=1`) to `EdgeHigh`, and forces Level-Triggered + Active-Low (`bits 15 & 13 = 0xA000`) on IOAPIC `IRQ 7` when left at `AppleAPICInterruptController`'s reset default (`0x00010047`).
+     - **Earlier Telemetry Publish (`+100 ms`) & `wake4:` RTE Line:** Flushes `0xAF` and `wake1:`..`wake4:` syslogs at `+100 ms` post-wake so even rapid power cuts preserve complete `SCI`/`IRQ 7`/`Pin 0`/`Pin 54` and `Wake Type` diagnostics.
+   - **Previous `v1.6.3` (Deferred `DarkWake → FullWake` Promotion & Split Wake Logs):**
      - **Deferred `GPIO._EVT` & `IOPMrootDomain::reportUserInput()` (+600 ms & +2000 ms):** Calling `reportUserInput()` (`IODisplayWrangler::activityTickle`) synchronously inside `IOPlatformWakeAction` ran before `resume_cluster_powerdown_locked` and before `IOPMrootDomain` entered `DarkWake`, leaving the display off in `DarkWake` after `Deep Idle` resume. `v1.6.3` defers both `evalGpioEvt()` and `reportUserInput()` to post-wake `thread_call` timers (+600 ms and +2000 ms), promotes `DarkWake → FullWake` for physical button/GPIO/GPE/test/non-strict wakes while keeping RTC-only wakes in `DarkWake`, and adds `amds0ix_userinput=0` isolation plus `UserInputEnabled`/`UserInputCalls` telemetry.
      - **Non-Truncated Split Wake Syslogs (`wake1:` / `wake2:` / `wake3:`):** Splits the 43-argument wake summary into three short `<160`-char `SYSLOG` lines so macOS Tahoe `os_log` / `tracev3` persists complete S0i3 residency, wake-source, AP-resume, and blocker data without truncation.
    - **Previous `v1.6.2` (Diagnostics & Safety Isolation):**

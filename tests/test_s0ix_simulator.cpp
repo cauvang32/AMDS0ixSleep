@@ -174,7 +174,7 @@ static SimSleepResult runSimulatedSleep(PhoenixHwSim &hw, const Config &cfg) {
     AmdGpioPinUpdate pin0Upd {};
     AmdGpioPinUpdate pin54Upd {};
     if (cfg.gpioWake) {
-        pin0Upd = computeAmdGpioPinWake(hw.gpioPin0, kAmdGpioTrigEdgeHigh);
+        pin0Upd = computeAmdGpioPinWake(hw.gpioPin0, selectAmdGpioPin0Trigger(hw.gpioPin0));
         if (pin0Upd.valid) {
             hw.gpioPin0 = pin0Upd.armVal & ~kAmdGpioStsMask;
         }
@@ -734,6 +734,38 @@ static void testExitHaltToOffAndDualEvtAndFallbackHook() {
     std::printf("PASS: testExitHaltToOffAndDualEvtAndFallbackHook\n");
 }
 
+static void testV164WakeTypeMwaitxAndPin0ActiveLow() {
+    // 1) FA507XV live boot Pin 0 = 0x08150b00 (Level/Active-Low, PIN_STS=1 pull-up high)
+    //    and IOAPIC IRQ 7 = 0x00010047 (AppleAPIC reset default Edge/Active-High, masked)
+    const uint32_t bootPin0 = 0x08150b00U;
+    const uint32_t trig = selectAmdGpioPin0Trigger(bootPin0);
+    assert(trig == kAmdGpioTrigEdgeLow);
+    const AmdGpioPinUpdate pin0Upd = computeAmdGpioPinWake(bootPin0, trig);
+    assert(pin0Upd.valid && (pin0Upd.armVal & kAmdGpioTrigMask) == kAmdGpioTrigEdgeLow);
+    assert(pin0Upd.restoreW1cVal == (bootPin0 | kAmdGpioStsMask));
+
+    const IoapicRteUpdate gpio7 = computeWakeIoapicRte(0x00010047U, (0x04U << 24), 0x00U, true);
+    assert(gpio7.valid && gpio7.newLo == 0x0000A047U && (gpio7.newHi >> 24) == 0x00U);
+
+    // 2) MWAITX timed wait self-exits amds0ix_test_ms=3000 with zero TMR_EN / IOAPIC dependency
+    const uint32_t sliceEbx = computeMwaitxSliceEbx(3992000000ULL, kMwaitxSliceMs);
+    assert(sliceEbx > 190000000U && sliceEbx < 210000000U);
+    const uint64_t ticksPerSlice = (static_cast<uint64_t>(kMwaitxSliceMs) * kPmTmrFreqHz) / 1000ULL;
+    uint64_t elapsed = 0ULL;
+    uint32_t slices = 0U;
+    while (!shouldTriggerTestWake(elapsed, 3000U) && slices < 100U) {
+        elapsed += ticksPerSlice;
+        slices++;
+    }
+    assert(slices == 61U && shouldTriggerTestWake(elapsed, 3000U)); // 60 * floor(178977.25) is 15 ticks short
+
+    // 3) Wake Type = "User" promotes Deep Idle test wake only when lid is open and unset
+    WakeStatus none {};
+    assert(shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, true, none, true, false, true));
+    assert(!shouldPublishWakeTypeUser(kPmSleepTypeDeepIdle, false, false, none, true, false, true));
+    std::printf("PASS: testV164WakeTypeMwaitxAndPin0ActiveLow\n");
+}
+
 } // namespace
 
 int main() {
@@ -746,6 +778,7 @@ int main() {
     testGpioPin0Pin54WakeAndMasterEoi();
     testPmKextRegister16CpuFastWake();
     testExitHaltToOffAndDualEvtAndFallbackHook();
+    testV164WakeTypeMwaitxAndPin0ActiveLow();
     std::printf("ALL S0IX SIMULATOR + 16-CPU + FUZZ TESTS PASSED\n");
     return 0;
 }
