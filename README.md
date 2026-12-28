@@ -109,7 +109,7 @@ After a short desk test and wake, capture the following before another sleep:
 date
 pmset -g log | tail -n 100
 pmset -g assertions
-ioreg -rd1 -c IOPMrootDomain | grep -A 60 AMDS0ixTelemetry
+ioreg -rd1 -c IOPMrootDomain | awk '/"AMDS0ixTelemetry"/{f=1} f{print; d+=gsub(/\{/,"{")-gsub(/\}/,"}"); if(d<=0) exit}'
 /usr/bin/log show --style compact --last 15m --predicate 'eventMessage CONTAINS "amds0ix" OR eventMessage CONTAINS "AMDS0ix" OR eventMessage CONTAINS "XhciNudge"'
 ```
 
