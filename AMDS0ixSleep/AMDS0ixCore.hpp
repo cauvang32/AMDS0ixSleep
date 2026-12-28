@@ -77,8 +77,18 @@ constexpr uint32_t kGpioWakeSrcPin54     = (1U << 1);
 // PCI Power Management Control/Status (PMCSR) bits
 constexpr uint16_t kPciPmcsrStateMask    = 0x0003U;
 constexpr uint16_t kPciPmcsrD3Hot        = 0x0003U;
+constexpr uint16_t kPciPmcsrNoSoftRst    = 0x0008U;
 constexpr uint16_t kPciPmcsrPmeEn        = 0x0100U;
 constexpr uint16_t kPciPmcsrPmeSts       = 0x8000U;
+constexpr uint8_t  kPciCapIdPm           = 0x01U;
+constexpr uint8_t  kPciCapIdPcie         = 0x10U;
+constexpr uint16_t kPciCmdBusMaster      = 0x0004U;
+constexpr uint32_t kPciExpDevCapFlr      = (1U << 28);
+constexpr uint16_t kPciExpDevCtlFlr      = 0x8000U;
+constexpr uint16_t kPciExpDevStaTrp      = 0x0020U;
+constexpr uint16_t kPciCfgAddrPort       = 0x0CF8U;
+constexpr uint16_t kPciCfgDataPort       = 0x0CFCU;
+constexpr uint16_t kPciVendorCrs         = 0x0001U;
 
 // Phoenix (0x14e8) PMC Mailbox & Idlemask Registers (verified from Linux amd-pmc.ko)
 constexpr uint32_t kPhoenixMsgReg        = 0x538U;
@@ -441,6 +451,12 @@ enum class IdleMode : uint8_t {
     Mwait = 2,
 };
 
+enum class NvGpuPmMode : uint8_t {
+    Off      = 0, // Read-only telemetry of NVIDIA dGPU PCIe PMCSR/CMD/VID (default)
+    D3Hot    = 1, // Put 01:00.0 (+ sibling 01:00.1) in D3hot during S0ix, restore D0 before NVRM resume
+    D3HotFlr = 2, // D3hot during S0ix + D0 + PCIe Function Level Reset (FLR) before IOPCIFamily/NVRM resume
+};
+
 struct Config {
     bool     debug      = false;
     bool     noLps0     = false;
@@ -462,6 +478,7 @@ struct Config {
     bool     d3NvidiaAudio = false; // amds0ix_d3nvaudio=1 opts in D3hot for unbound 10de:22be (01:00.1)
     bool     userInput  = true;  // amds0ix_userinput=0 disables deferred DarkWake->FullWake reportUserInput()
     uint32_t testMs     = 0;     // amds0ix_test_ms=<1..60000> opt-in Stage 1 PM_TMR self-exit (0 = OFF)
+    NvGpuPmMode nvGpuPm = NvGpuPmMode::Off; // amds0ix_nvgpu_pm=off|d3hot|flr (0|1|2; default 0)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
     uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
@@ -570,6 +587,63 @@ inline uint16_t computeD3HotPmcsr(uint16_t origPmcsr) {
 /// Compute PMCSR value to restore original power state/PME_En without triggering W1C PME_Status.
 inline uint16_t computeRestorePmcsr(uint16_t origPmcsr) {
     return computePmcsrForState(origPmcsr, origPmcsr);
+}
+
+/// Build legacy Type 1 PCI configuration address (0xCF8) for standard 0x00..0xFF space.
+inline uint32_t makePciCfgAddr(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg) {
+    return 0x80000000U |
+           (static_cast<uint32_t>(bus) << 16) |
+           (static_cast<uint32_t>(dev & 0x1FU) << 11) |
+           (static_cast<uint32_t>(fn & 0x07U) << 8) |
+           (static_cast<uint32_t>(reg & 0xFCU));
+}
+
+/// Match a discrete NVIDIA display controller (Vendor 0x10DE, PCI base class 0x03).
+inline bool isNvidiaGpuPciDevice(uint32_t classCode24, uint16_t vendorId) {
+    return vendorId == kVendorNVIDIA && (((classCode24 >> 16) & 0xFFU) == 0x03U);
+}
+
+/// Parse amds0ix_nvgpu_pm=<off|0|d3hot|1|flr|2>. Unknown values safely default to Off.
+inline NvGpuPmMode parseNvGpuPmMode(const char *str) {
+    if (str == nullptr || str[0] == '\0') {
+        return NvGpuPmMode::Off;
+    }
+    if ((str[0] == '1' && str[1] == '\0') ||
+        (str[0] == 'd' && str[1] == '3' && str[2] == 'h' && str[3] == 'o' && str[4] == 't' && str[5] == '\0')) {
+        return NvGpuPmMode::D3Hot;
+    }
+    if ((str[0] == '2' && str[1] == '\0') ||
+        (str[0] == 'f' && str[1] == 'l' && str[2] == 'r' && str[3] == '\0') ||
+        (str[0] == 'd' && str[1] == '3' && str[2] == 'h' && str[3] == 'o' && str[4] == 't' &&
+         str[5] == '+' && str[6] == 'f' && str[7] == 'l' && str[8] == 'r' && str[9] == '\0')) {
+        return NvGpuPmMode::D3HotFlr;
+    }
+    return NvGpuPmMode::Off;
+}
+
+inline const char *nvGpuPmModeName(NvGpuPmMode mode) {
+    switch (mode) {
+        case NvGpuPmMode::D3Hot:    return "d3hot";
+        case NvGpuPmMode::D3HotFlr: return "flr";
+        case NvGpuPmMode::Off:
+        default:                    return "off";
+    }
+}
+
+inline bool isPciFlrSupported(uint32_t pcieDevCap) {
+    return (pcieDevCap & kPciExpDevCapFlr) != 0U;
+}
+
+inline uint16_t clearPciCmdBusMaster(uint16_t cmd) {
+    return static_cast<uint16_t>(cmd & ~kPciCmdBusMaster);
+}
+
+inline uint16_t computeFlrDevCtl(uint16_t devCtl) {
+    return static_cast<uint16_t>(devCtl | kPciExpDevCtlFlr);
+}
+
+inline bool isPciVendorReadyAfterReset(uint16_t vid, uint16_t expectedVid) {
+    return vid == expectedVid && vid != 0xFFFFU && vid != kPciVendorCrs && vid != 0x0000U;
 }
 
 /// Remap AppleACPIPlatformExpert sleep types 1, 2, 3, 7 from S3 (3) -> S0 (0)

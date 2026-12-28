@@ -560,6 +560,45 @@ static void testShouldPromoteFullWake() {
     std::printf("PASS: testShouldPromoteFullWake\n");
 }
 
+static void testNvidiaGpuPmAndFlrHelpers() {
+    // CF8 Type 1 PCI config address encoding (01:00.0 reg 0x60 / 0x64)
+    assert(makePciCfgAddr(0x01U, 0x00U, 0x00U, 0x00U) == 0x80010000U);
+    assert(makePciCfgAddr(0x01U, 0x00U, 0x01U, 0x64U) == 0x80010164U);
+    assert(makePciCfgAddr(0x01U, 0x00U, 0x00U, 0x66U) == 0x80010064U); // 4-byte aligned
+
+    // NVIDIA GPU PCI device matching (10de:28e0 display vs 10de:22be audio vs AMD iGPU)
+    assert(isNvidiaGpuPciDevice(0x030000U, kVendorNVIDIA));
+    assert(isNvidiaGpuPciDevice(0x030200U, kVendorNVIDIA));
+    assert(!isNvidiaGpuPciDevice(0x040300U, kVendorNVIDIA));
+    assert(!isNvidiaGpuPciDevice(0x030000U, kVendorAMDGraphics));
+
+    // Mode parser & names
+    assert(parseNvGpuPmMode(nullptr) == NvGpuPmMode::Off);
+    assert(parseNvGpuPmMode("") == NvGpuPmMode::Off);
+    assert(parseNvGpuPmMode("0") == NvGpuPmMode::Off);
+    assert(parseNvGpuPmMode("off") == NvGpuPmMode::Off);
+    assert(parseNvGpuPmMode("1") == NvGpuPmMode::D3Hot);
+    assert(parseNvGpuPmMode("d3hot") == NvGpuPmMode::D3Hot);
+    assert(parseNvGpuPmMode("2") == NvGpuPmMode::D3HotFlr);
+    assert(parseNvGpuPmMode("flr") == NvGpuPmMode::D3HotFlr);
+    assert(parseNvGpuPmMode("d3hot+flr") == NvGpuPmMode::D3HotFlr);
+    assert(parseNvGpuPmMode("bogus") == NvGpuPmMode::Off);
+    assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::Off), "off") == 0);
+    assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::D3Hot), "d3hot") == 0);
+    assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::D3HotFlr), "flr") == 0);
+
+    // FLR capability, Bus Master clear, DevCtl FLR trigger, and post-reset VID readiness
+    assert(isPciFlrSupported(kPciExpDevCapFlr));
+    assert(!isPciFlrSupported(0x00000000U));
+    assert(clearPciCmdBusMaster(0x0407U) == 0x0403U);
+    assert(computeFlrDevCtl(0x2810U) == 0xA810U);
+    assert(isPciVendorReadyAfterReset(kVendorNVIDIA, kVendorNVIDIA));
+    assert(!isPciVendorReadyAfterReset(0xFFFFU, kVendorNVIDIA));
+    assert(!isPciVendorReadyAfterReset(kPciVendorCrs, kVendorNVIDIA));
+    assert(!isPciVendorReadyAfterReset(0x0000U, kVendorNVIDIA));
+    std::printf("PASS: testNvidiaGpuPmAndFlrHelpers\n");
+}
+
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
@@ -577,6 +616,7 @@ int main() {
     testUnboundPciD3FilterAndPmcsr();
     testFreeTraceSlotsAndTestWake();
     testShouldPromoteFullWake();
+    testNvidiaGpuPmAndFlrHelpers();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;
 }

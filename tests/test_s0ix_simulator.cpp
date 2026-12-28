@@ -766,6 +766,33 @@ static void testV164WakeTypeMwaitxAndPin0ActiveLow() {
     std::printf("PASS: testV164WakeTypeMwaitxAndPin0ActiveLow\n");
 }
 
+static void testV165NvidiaGpuD3AndFlrSequence() {
+    // Simulate RTX 4060 AD107 (01:00.0) staying in D0 across IOPCIFamily quiesce,
+    // then transitioned by AMDS0ixSleep via direct CF8/CFC in IOPlatformSleepAction / WakeAction.
+    uint16_t pmcsr = 0x0008U; // D0 with NoSoftRst=1
+    uint16_t cmd   = 0x0407U; // IO+MEM+BME+IntDis
+    uint16_t devCtl = 0x2810U;
+
+    // 1) Sleep: D3hot transition
+    const uint16_t d3Val = computeD3HotPmcsr(pmcsr);
+    assert((d3Val & kPciPmcsrStateMask) == kPciPmcsrD3Hot);
+    assert((d3Val & kPciPmcsrNoSoftRst) == kPciPmcsrNoSoftRst);
+    assert((d3Val & kPciPmcsrPmeEn) == 0U);
+
+    // 2) Wake: D3hot -> D0 transition
+    const uint16_t d0Val = computePmcsrForState(pmcsr, 0U);
+    assert((d0Val & kPciPmcsrStateMask) == 0U);
+    assert((d0Val & kPciPmcsrPmeSts) == 0U);
+
+    // 3) Opt-in FLR: clear BME, trigger FLR bit 15, poll CRS -> 0x10DE ready
+    assert(clearPciCmdBusMaster(cmd) == 0x0403U);
+    assert((computeFlrDevCtl(devCtl) & kPciExpDevCtlFlr) == kPciExpDevCtlFlr);
+    assert(!isPciVendorReadyAfterReset(0xFFFFU, kVendorNVIDIA));
+    assert(!isPciVendorReadyAfterReset(kPciVendorCrs, kVendorNVIDIA));
+    assert(isPciVendorReadyAfterReset(kVendorNVIDIA, kVendorNVIDIA));
+    std::printf("PASS: testV165NvidiaGpuD3AndFlrSequence\n");
+}
+
 } // namespace
 
 int main() {
@@ -779,6 +806,7 @@ int main() {
     testPmKextRegister16CpuFastWake();
     testExitHaltToOffAndDualEvtAndFallbackHook();
     testV164WakeTypeMwaitxAndPin0ActiveLow();
+    testV165NvidiaGpuD3AndFlrSequence();
     std::printf("ALL S0IX SIMULATOR + 16-CPU + FUZZ TESTS PASSED\n");
     return 0;
 }
