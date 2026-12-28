@@ -151,6 +151,7 @@ static volatile bool    gHaltArmed               = false;
 static volatile bool    gPlatformActionsRegistered = false;
 static volatile bool    gLps0EnteredInSleepAction = false;
 static uint32_t         gSleepCount              = 0;
+static uint32_t         gUserInputCalls          = 0;
 static uint32_t         gLps0EnterOkMask         = 0;
 static uint32_t         gLps0ExitOkMask          = 0;
 
@@ -305,9 +306,10 @@ static uint32_t          gIoapicMaxRedir = 0;
 static uint16_t gCStateBase = kDefaultCStateBase;
 static bool     gMwaitIbe   = false;
 
-// Deferred init & post-wake telemetry publication threads
-static thread_call_t gInitCall    = nullptr;
-static thread_call_t gPublishCall = nullptr;
+// Deferred init & post-wake telemetry / FullWake promotion threads
+static thread_call_t gInitCall     = nullptr;
+static thread_call_t gPublishCall  = nullptr;
+static thread_call_t gFullWakeCall = nullptr;
 
 // Hooked function pointers
 static mach_vm_address_t orgPmCPUHalt                  = 0;
@@ -1325,6 +1327,8 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetBool(dict, "D3UnboundEnabled", gCfg.d3Unbound);
     dictSetBool(dict, "D3IgfxEnabled", gCfg.d3Igfx);
     dictSetBool(dict, "D3NvAudioEnabled", gCfg.d3NvidiaAudio);
+    dictSetBool(dict, "UserInputEnabled", gCfg.userInput);
+    dictSetU64(dict, "UserInputCalls", gUserInputCalls, 32);
     dictSetBool(dict, "KbdBlEnabled", gCfg.kbdBl);
     dictSetBool(dict, "EcDrainEnabled", gCfg.ecDrain);
     dictSetBool(dict, "Pc6Enabled", gCfg.pc6);
@@ -1417,54 +1421,41 @@ static void publishSleepTelemetry() {
     }
 
     SYSLOG("amds0ix",
-           "wake summary: s0i3_ok=%u s0i3_us=%llu fch_us=%llu enter_us=%llu resume_us=%llu hint_cnt=%u idlemask=(0x%08x->0x%08x) wake=(pm1=0x%04x,gpe=0x%08x,gpio=0x%08x,irr=0x%08x,tmr=%d) en=(pm1=0x%04x,gpe=0x%08x,p0=0x%08x->0x%08x,p54=0x%08x->0x%08x,gws0=0x%08x->0x%08x,gws1=0x%08x->0x%08x) ec=(sts=0x%02x,drained=%u,q=0x%02x) dsm=(pa=%d,en=0x%x,ex=0x%x) ioapic=(sci:0x%08x->0x%08x,gpio:0x%08x->0x%08x) apC3=%u apH=%u apW=%u bspApic=%u d3=(%u:[%s]) iters=%u spinAbort=%d blockers(%u)=[%s]",
+           "wake1: s0i3=%u s0i3Us=%llu fchUs=%llu idle=(0x%08x->0x%08x) iters=%u spin=%d test=%d",
            gHasLastMetrics ? gLastMetrics.s0i3LastEntryStatus : 0U,
            gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeInS0i3LastUs) : 0ULL,
            static_cast<unsigned long long>(gLastSummary.fchS0i3ResidencyUs),
-           gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeEnteringS0i3LastUs) : 0ULL,
-           gHasLastMetrics ? static_cast<unsigned long long>(gLastMetrics.timeToResumeLastUs) : 0ULL,
-           gHasLastMetrics ? gLastMetrics.hintCount : 0U,
            gLastSummary.idlemaskBefore,
            gLastSummary.idlemaskAfter,
+           gLastSummary.iters,
+           gLastSummary.spinAbort ? 1 : 0,
+           gLastSummary.testWake ? 1 : 0);
+    SYSLOG("amds0ix",
+           "wake2: pm1=0x%04x gpe=0x%08x gpio=0x%08x irr=0x%08x tmr=%d apC3=%u apH=%u apW=%u d3=%u",
            gLastSummary.wake.pm1Wake,
            gLastSummary.wake.gpeWake,
            gLastSummary.wake.gpioWake,
            gLastSummary.wake.irrWake,
            gLastSummary.wake.tmrWake ? 1 : 0,
-           gLastSummary.pm1EnDuring,
-           gLastSummary.gpe0EnDuring,
-           gLastSummary.gpioPin0Before,
-           gLastSummary.gpioPin0During,
-           gLastSummary.gpioPin54Before,
-           gLastSummary.gpioPin54During,
-           gLastSummary.gpioWakeSts0Before,
-           gLastSummary.gpioWakeSts0During,
-           gLastSummary.gpioWakeSts1Before,
-           gLastSummary.gpioWakeSts1During,
-           gLastSummary.ecStsBefore,
-           gLastSummary.ecDrainedCount,
-           gLastSummary.ecLastQuery,
-           gLastSummary.lps0ViaPlatformAction ? 1 : 0,
-           gLastSummary.lps0EnterOkMask,
-           gLastSummary.lps0ExitOkMask,
-           gLastSummary.sciRteBefore,
-           gLastSummary.sciRteDuring,
-           gLastSummary.gpioRteBefore,
-           gLastSummary.gpioRteDuring,
            gLastSummary.apC3Parked,
            __atomic_load_n(&gApHalts, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gApWakes, __ATOMIC_ACQUIRE),
-           static_cast<unsigned>(gLastSummary.bspApicId),
-           gLastSummary.d3UnboundCount,
-           gD3SummaryBuf[0] != '\0' ? gD3SummaryBuf : "none",
-           gLastSummary.iters,
-           gLastSummary.spinAbort ? 1 : 0,
+           gLastSummary.d3UnboundCount);
+    SYSLOG("amds0ix",
+           "wake3: dsm=(pa=%d,en=0x%x,ex=0x%x) ec=(0x%02x,%u,0x%02x) ui=%u blk(%u)=[%s]",
+           gLastSummary.lps0ViaPlatformAction ? 1 : 0,
+           gLastSummary.lps0EnterOkMask,
+           gLastSummary.lps0ExitOkMask,
+           gLastSummary.ecStsBefore,
+           gLastSummary.ecDrainedCount,
+           gLastSummary.ecLastQuery,
+           gUserInputCalls,
            blockerCount,
            blockerBuf[0] != '\0' ? blockerBuf : "none");
 
     if (gHasLastMetrics && gLastMetrics.s0i3LastEntryStatus == 0U) {
         SYSLOG("amds0ix",
-               "WARNING: Hardware S0i3 was NOT reached (idlemask=0x%08x blockers=[%s]) - do not store sleeping laptop in a closed bag until resolved!",
+               "WARNING: Hardware S0i3 NOT reached (idle=0x%08x blk=[%s]) - do not bag!",
                gLastSummary.idlemaskBefore,
                blockerBuf[0] != '\0' ? blockerBuf : "none");
     }
@@ -1540,15 +1531,51 @@ static void publishSleepTelemetry() {
     recordTrace(kTracePublished);
 }
 
+static void promoteFullWakeIfNeeded() {
+    if (!gLastSummary.valid ||
+        !shouldPromoteFullWake(gLastSummary.wake, gLastSummary.testWake,
+                               gCfg.strictWake, gCfg.userInput)) {
+        return;
+    }
+    if (gFnReportUserInput != nullptr) {
+        if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+            gUserInputCalls++;
+            gFnReportUserInput(rd);
+        }
+    }
+}
+
 static void deferredPublishCallback(thread_call_param_t, thread_call_param_t) {
+    if (gLastSummary.valid) {
+        const uint32_t gpioW = gLastSummary.wake.gpioWake;
+        if ((gpioW & kGpioWakeSrcPin0) != 0U) {
+            evalGpioEvt(0U);
+        }
+        if ((gpioW & kGpioWakeSrcPin54) != 0U) {
+            evalGpioEvt(kAmdGpioPin54Idx);
+        }
+    }
+    promoteFullWakeIfNeeded();
     publishSleepTelemetry();
+}
+
+static void deferredFullWakeCallback(thread_call_param_t, thread_call_param_t) {
+    promoteFullWakeIfNeeded();
 }
 
 static void scheduleTelemetryPublish() {
     if (gPublishCall != nullptr) {
         uint64_t deadline = 0;
-        clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+        clock_interval_to_deadline(600, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gPublishCall, deadline);
+    }
+    if (gFullWakeCall != nullptr &&
+        gLastSummary.valid &&
+        shouldPromoteFullWake(gLastSummary.wake, gLastSummary.testWake,
+                              gCfg.strictWake, gCfg.userInput)) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(gFullWakeCall, deadline);
     }
 }
 
@@ -2291,6 +2318,9 @@ static bool prepareHardwareForSleep() {
     if (gInitCall != nullptr) {
         thread_call_cancel_wait(gInitCall);
     }
+    if (gFullWakeCall != nullptr) {
+        thread_call_cancel(gFullWakeCall);
+    }
     if (__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) != 2 ||
         (!gCfg.noPmc && gPmcVa == nullptr) ||
         (!gCfg.noLps0 && gPepDev == nullptr)) {
@@ -2346,25 +2376,9 @@ static void finishS0ixWakeActions() {
     lps0Exit(true);
     restoreUnboundPciD3();
     restoreKbdBacklightIfSaved();
-    if (gLastSummary.valid) {
-        const uint32_t gpioW = gLastSummary.wake.gpioWake;
-        if ((gpioW & kGpioWakeSrcPin0) != 0U) {
-            evalGpioEvt(0U);
-        }
-        if ((gpioW & kGpioWakeSrcPin54) != 0U) {
-            evalGpioEvt(kAmdGpioPin54Idx);
-        }
-        if ((gpioW & (kGpioWakeSrcPin0 | kGpioWakeSrcPin54)) != 0U ||
-            (gLastSummary.wake.pm1Wake & kPm1PwrBtnSts) != 0U ||
-            gLastSummary.wake.tmrWake) {
-            if (gFnReportUserInput != nullptr) {
-                if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-                    gFnReportUserInput(rd);
-                }
-            }
-        }
-    }
     gLastSummary.lps0ExitOkMask = gLps0ExitOkMask;
+    // Defer GPIO _EVT and reportUserInput() until after IOPlatformWakeAction returns
+    // and IOPMrootDomain transitions into DarkWake (with IODisplayWrangler awake).
     scheduleTelemetryPublish();
 }
 
@@ -2458,6 +2472,7 @@ static void parseBootArgs() {
     parseBoolArg("amds0ix_hpet_fix", &gCfg.hpetFix, true);
     parseBoolArg("amds0ix_d3igpu", &gCfg.d3Igfx, true);
     parseBoolArg("amds0ix_d3nvaudio", &gCfg.d3NvidiaAudio, true);
+    parseBoolArg("amds0ix_userinput", &gCfg.userInput, true);
 
     uint32_t testMsArg = 0;
     if (PE_parse_boot_argn("amds0ix_test_ms", &testMsArg, sizeof(testMsArg))) {
@@ -2630,8 +2645,9 @@ static void startPlugin() {
     lilu.onPatcherLoadForce(onPatcherLoad);
     lilu.onKextLoadForce(&kextACPI, 1, onKextLoad);
 
-    gPublishCall = thread_call_allocate(deferredPublishCallback, nullptr);
-    gInitCall    = thread_call_allocate(deferredInitCallback, nullptr);
+    gPublishCall  = thread_call_allocate(deferredPublishCallback, nullptr);
+    gFullWakeCall = thread_call_allocate(deferredFullWakeCallback, nullptr);
+    gInitCall     = thread_call_allocate(deferredInitCallback, nullptr);
     if (gInitCall != nullptr) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(5000, kMillisecondScale, &deadline);

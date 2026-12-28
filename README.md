@@ -6,7 +6,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.6.2`)
+## Components & Features (`v1.6.3`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
@@ -16,8 +16,11 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.2 — Lilu Plugin)**
-   - **What's New in `v1.6.2` (Diagnostics & Safety Isolation):**
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.3 — Lilu Plugin)**
+   - **What's New in `v1.6.3` (Deferred `DarkWake → FullWake` Promotion & Split Wake Logs):**
+     - **Deferred `GPIO._EVT` & `IOPMrootDomain::reportUserInput()` (+600 ms & +2000 ms):** Calling `reportUserInput()` (`IODisplayWrangler::activityTickle`) synchronously inside `IOPlatformWakeAction` ran before `resume_cluster_powerdown_locked` and before `IOPMrootDomain` entered `DarkWake`, leaving the display off in `DarkWake` after `Deep Idle` resume. `v1.6.3` defers both `evalGpioEvt()` and `reportUserInput()` to post-wake `thread_call` timers (+600 ms and +2000 ms), promotes `DarkWake → FullWake` for physical button/GPIO/GPE/test/non-strict wakes while keeping RTC-only wakes in `DarkWake`, and adds `amds0ix_userinput=0` isolation plus `UserInputEnabled`/`UserInputCalls` telemetry.
+     - **Non-Truncated Split Wake Syslogs (`wake1:` / `wake2:` / `wake3:`):** Splits the 43-argument wake summary into three short `<160`-char `SYSLOG` lines so macOS Tahoe `os_log` / `tracev3` persists complete S0i3 residency, wake-source, AP-resume, and blocker data without truncation.
+   - **Previous `v1.6.2` (Diagnostics & Safety Isolation):**
      - **Read-Only Free CMOS Trace Scan (`0x80..0xFF`):** Whenever `amds0ix_trace` or `amds0ixdbg=1` is set, scans extended CMOS `0x80..0xFF` without writing any byte and logs/publishes `TraceFreeCount` + `TraceFreeSlots` (including when a requested slot is refused, e.g., `0x88 == 0x40` on FA507XV).
      - **Gated `10de:22be` (`01:00.1` RTX 4060 HDMI Audio) D3hot:** Now disabled by default and gated behind opt-in `amds0ix_d3nvaudio=1` so it cannot race `NVRM` (`01:00.0`) during sleep entry.
      - **Opt-In Stage 1 Self-Exit (`amds0ix_test_ms=<1..60000>`) & Isolation Telemetry:** Adds a monotonic `PM_TMR` self-exit timeout inside `runBspS0ixHalt()` (strictly `0` = OFF by default for bag safety), plus `LastTestWake`, `D3NvAudioEnabled`, `KbdBlEnabled`, `EcDrainEnabled`, `Pc6Enabled`, `HpetFixEnabled`, `TestMs`, and `IdleMode` telemetry keys.
@@ -169,6 +172,7 @@ Linux is useful as a reference for ACPI LPS0 sequencing, AMD PMC SMU logging, bl
 | `amds0ix_apc3=0` | `1` | Disable AMD C3/CC6 parking of offline AP cores during S0ix sleep |
 | `amds0ix_d3unbound=0` | `1` | Disable `D3hot` power transition of driverless PCIe endpoints (`IPU`, `USB4`, `ACP`) during sleep |
 | `amds0ix_d3nvaudio=1` | `0` | Opt-in `D3hot` for driverless `10de:22be` (`01:00.1` RTX 4060 HDMI Audio; off by default to avoid racing `NVRM`) |
+| `amds0ix_userinput=0` | `1` | Disable deferred post-wake `IOPMrootDomain::reportUserInput()` (`DarkWake → FullWake` display promotion) |
 | `amds0ix_trace=0xNN` | off (`0`) | Opt-in extended CMOS (`0x80..0xFF`) stage markers (`0xA0..0xAF`) across resets; pick an unused slot from `TraceFreeSlots` (`0x88` is firmware-owned on FA507XV) |
 | `amds0ix_pmreg=0` | `1` | Disable `pmKextRegister(102)` fast AP resume and fall back to Lilu `_pmCPUHalt` hook |
 | `amds0ix_kbdbl=0` | `1` | Disable `ATKD` (`0x00050021`) keyboard backlight suspend/restore |

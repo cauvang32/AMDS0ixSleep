@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.6.2</string>
+	<string>1.6.3</string>
 	<key>CFBundleVersion</key>
-	<string>1.6.2</string>
+	<string>1.6.3</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AMDS0ixSleep</key>
@@ -50,7 +50,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Local AMD Phoenix S0ix Sleep Plugin</string>
 	<key>OSBundleCompatibleVersion</key>
-	<string>1.6.2</string>
+	<string>1.6.3</string>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>as.vit9696.Lilu</key>

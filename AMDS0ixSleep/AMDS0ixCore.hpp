@@ -428,6 +428,7 @@ struct Config {
     bool     hpetFix    = true;  // amds0ix_hpet_fix=0 disables stopped HPET comparator standing-match clear
     bool     d3Igfx     = false; // amds0ix_d3igpu=1 opts in transitioning unbound Radeon 780M (1002:15bf) to D3hot
     bool     d3NvidiaAudio = false; // amds0ix_d3nvaudio=1 opts in D3hot for unbound 10de:22be (01:00.1)
+    bool     userInput  = true;  // amds0ix_userinput=0 disables deferred DarkWake->FullWake reportUserInput()
     uint32_t testMs     = 0;     // amds0ix_test_ms=<1..60000> opt-in Stage 1 PM_TMR self-exit (0 = OFF)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
@@ -654,6 +655,23 @@ inline WakeStatus evaluateWakeStatus(uint16_t pm1Sts,
     st.shouldWake = (st.pm1Wake != 0U || st.gpeWake != 0U || st.gpioWake != 0U ||
                      st.irrWake != 0U || st.tmrWake);
     return st;
+}
+
+/// Decide whether a wake event should trigger deferred IOPMrootDomain::reportUserInput()
+/// to promote DarkWake -> FullWake (turning the display back on).
+/// Keeps RTC-only wakes in DarkWake, and honors strictWake + allowUserInput isolation.
+inline bool shouldPromoteFullWake(const WakeStatus &wake,
+                                  bool testWake,
+                                  bool strictWake,
+                                  bool allowUserInput = true) {
+    if (!allowUserInput) {
+        return false;
+    }
+    const bool physicalGpio = (wake.gpioWake & (kGpioWakeSrcPin0 | kGpioWakeSrcPin54)) != 0U;
+    const bool physicalBtn  = (wake.pm1Wake & (kPm1PwrBtnSts | kPm1SlpBtnSts)) != 0U;
+    const bool gpeWake      = (wake.gpeWake != 0U);
+    const bool devIrrWake   = (!strictWake && wake.irrWake != 0U);
+    return physicalGpio || physicalBtn || gpeWake || wake.tmrWake || testWake || devIrrWake;
 }
 
 namespace detail {

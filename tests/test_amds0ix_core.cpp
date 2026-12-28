@@ -488,6 +488,35 @@ static void testFreeTraceSlotsAndTestWake() {
     std::printf("PASS: testFreeTraceSlotsAndTestWake\n");
 }
 
+static void testShouldPromoteFullWake() {
+    WakeStatus none {};
+    assert(!shouldPromoteFullWake(none, false, false, true));
+    assert(shouldPromoteFullWake(none, true, false, true));   // testWake promotes
+    assert(!shouldPromoteFullWake(none, true, false, false)); // amds0ix_userinput=0 suppresses
+
+    WakeStatus rtcOnly {};
+    rtcOnly.pm1Wake = kPm1RtcSts;
+    assert(!shouldPromoteFullWake(rtcOnly, false, false, true)); // RTC stays DarkWake
+
+    WakeStatus pwrBtn {};
+    pwrBtn.pm1Wake = kPm1PwrBtnSts;
+    assert(shouldPromoteFullWake(pwrBtn, false, true, true));
+
+    WakeStatus gpio0 {};
+    gpio0.gpioWake = kGpioWakeSrcPin0;
+    assert(shouldPromoteFullWake(gpio0, false, true, true));
+
+    WakeStatus gpe {};
+    gpe.gpeWake = (1U << 4);
+    assert(shouldPromoteFullWake(gpe, false, true, true));
+
+    WakeStatus irr {};
+    irr.irrWake = 0x55000001U;
+    assert(shouldPromoteFullWake(irr, false, false, true));  // non-strict promotes
+    assert(!shouldPromoteFullWake(irr, false, true, true));  // strictWake blocks IRR promotion
+    std::printf("PASS: testShouldPromoteFullWake\n");
+}
+
 int main() {
     testFadtAndSmuMetricsOffsets();
     testUuidWireOrder();
@@ -504,6 +533,7 @@ int main() {
     testSelectLps0DsmRevisionAndKbdBacklight();
     testUnboundPciD3FilterAndPmcsr();
     testFreeTraceSlotsAndTestWake();
+    testShouldPromoteFullWake();
     std::printf("ALL AMDS0IX CORE TESTS PASSED\n");
     return 0;
 }
