@@ -1083,6 +1083,8 @@ static void ensureCpuAndLapicInitOnce() {
     gCpuInitDone = true;
 }
 
+static void discoverNvidiaGpu();
+
 static bool initHardwareStep() {
     uint8_t expectedBusy = 0;
     while (!__atomic_compare_exchange_n(&gInitBusy, &expectedBusy, 1, false,
