@@ -40,7 +40,9 @@ jobs:
           grep -q 'Method (LPS0, 0, NotSerialized)' /tmp/acpi-test/SSDT-S0ix.dsl
           grep -q 'Method (LXEN, 0, NotSerialized)' /tmp/acpi-test/SSDT-S0ix.dsl
           grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-S0ix.dsl
-          grep -q 'Name (PRW0, Package (0x02)' /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
+          grep -q 'Method (_PRW, 0, NotSerialized)' /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
+          grep -q 'Method (PRW0, 0, NotSerialized)' /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
+          grep -q '_OSI ("Darwin")' /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
           cat /tmp/acpi-test/SSDT-ALIBFix.dsl
           cat /tmp/acpi-test/SSDT-S0ix.dsl
           cat /tmp/acpi-test/SSDT-FA507XV-Wake.dsl
@@ -49,6 +51,7 @@ jobs:
         run: |
           chmod +x tests/test_acpi_aml_exec.sh
           ./tests/test_acpi_aml_exec.sh
+          python3 tests/test_build_aml.py
 
       - name: Run C++17 unit tests, Phoenix S0ix simulator (16-CPU + 10k fuzz) & XhciNudge sim under g++ AND clang++ (ASan + UBSan)
         run: |
@@ -253,7 +256,7 @@ jobs:
             - Opt-in \`amds0ix_tmr_wake=1\` diagnostic auto-wake (strictly off by default), \`16\`-stage CMOS trace (\`amds0ix_trace\`), and SMU \`idlemask\`/FCH 48 MHz residency telemetry
           - \`XhciNudge.kext\` (\`v1.3.1\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
           - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` + \`\\_GPE.LXEN\` (\`_OSI("Darwin")\`)
-          - \`ACPI/SSDT-FA507XV-Wake.aml\` — Darwin-only \`PRW0\` (\`GPE 0x04\`) on \`\\_SB.LID0\` and \`\\_SB.PWRB\`
+          - \`ACPI/SSDT-FA507XV-Wake.aml\` — Darwin-only \`_PRW\`/\`PRW0\` (\`GPE 0x04\`); Linux rejects the non-Darwin GPE descriptor
           - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
           - \`scripts/install-to-ocesp.sh\` & \`scripts/rollback-ocesp.sh\` — Staged installer (\`--stage kext|ssdt|full\`), automatic \`OC-PRISTINE-BACKUP\`, auto-repair for invalid \`Misc -> Debug\`, and 1-command Ubuntu recovery
           - \`LICENSE\` (MIT), \`README.md\`, and \`SHA256SUMS.txt\`

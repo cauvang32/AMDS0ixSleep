@@ -49,7 +49,7 @@ DARWIN_OUT="$(acpiexec -b 'osi install Darwin; evaluate \_SB.LPS0; evaluate \_GP
 echo "=== acpiexec (Darwin) ==="
 echo "${DARWIN_OUT}"
 
-LINUX_OUT="$(acpiexec -b 'osi remove Darwin; evaluate \_SB.LPS0; evaluate \_GPE.LXEN; evaluate \_SB.LID0._PRW; evaluate \_SB.PWRB._PRW; evaluate \_SB.ALIB 1 2; quit' \
+LINUX_OUT="$(acpiexec -b 'osi remove Darwin; evaluate \_SB.LPS0; evaluate \_GPE.LXEN; evaluate \_SB.LID0._PRW; evaluate \_SB.LID0.PRW0; evaluate \_SB.PWRB._PRW; evaluate \_SB.PWRB.PRW0; evaluate \_SB.ALIB 1 2; quit' \
     "${TMP_DIR}/MOCK_DSDT.aml" "${TMP_DIR}/SSDT-S0ix.aml" "${TMP_DIR}/SSDT-FA507XV-Wake.aml" "${TMP_DIR}/SSDT-ALIBFix.aml" 2>&1)"
 echo "=== acpiexec (Linux) ==="
 echo "${LINUX_OUT}"
@@ -61,7 +61,8 @@ import sys
 def extract_eval_block(text: str, sym: str) -> str:
     idx = text.find(f"Evaluating {sym}")
     assert idx != -1, f"Missing evaluation block for {sym} in acpiexec output"
-    return text[idx:idx + 500]
+    end = text.find("\nEvaluating ", idx + 1)
+    return text[idx:] if end == -1 else text[idx:end]
 
 def extract_eval(text: str, sym: str) -> str:
     sub = extract_eval_block(text, sym)
@@ -73,6 +74,13 @@ def assert_prw_pkg(text: str, sym: str) -> None:
     sub = extract_eval_block(text, sym)
     ints = [int(x, 16) for x in re.findall(r"\[Integer\]\s*=\s*(?:0x)?([0-9A-Fa-f]+)", sub)]
     assert ints[:2] == [0x04, 0x03], f"Unexpected {sym} elements {ints} in:\n{sub}"
+
+def assert_disabled_wake_pkg(text: str, sym: str) -> None:
+    sub = extract_eval_block(text, sym)
+    assert "[Package] Contains 2 Elements:" in sub, f"Expected a two-element _PRW package for {sym} in:\n{sub}"
+    assert "[Package] Contains 0 Elements:" in sub, f"Expected an invalid GPE descriptor for {sym} in:\n{sub}"
+    ints = [int(x, 16) for x in re.findall(r"\[Integer\]\s*=\s*(?:0x)?([0-9A-Fa-f]+)", sub)]
+    assert ints == [0x03], f"Unexpected active GPE descriptor for {sym}: {ints}\n{sub}"
 
 darwin_out, linux_out = sys.argv[1], sys.argv[2]
 
@@ -91,9 +99,11 @@ assert_prw_pkg(darwin_out, r"\_SB.PWRB.PRW0")
 
 assert extract_eval(linux_out, r"\_SB.LPS0") == "0x0", "Linux LPS0 != 0"
 assert extract_eval(linux_out, r"\_GPE.LXEN") == "0x0", "Linux LXEN != 0"
-assert_prw_pkg(linux_out, r"\_SB.LID0._PRW")
-assert_prw_pkg(linux_out, r"\_SB.PWRB._PRW")
+assert_disabled_wake_pkg(linux_out, r"\_SB.LID0._PRW")
+assert_disabled_wake_pkg(linux_out, r"\_SB.LID0.PRW0")
+assert_disabled_wake_pkg(linux_out, r"\_SB.PWRB._PRW")
+assert_disabled_wake_pkg(linux_out, r"\_SB.PWRB.PRW0")
 assert extract_eval(linux_out, r"\_SB.ALIB") == "0xcafe", "Linux ALIB did not forward to XLIB"
 
-print("PASS: ACPICA acpiexec VM verified Darwin (LPS0=1, LXEN=1, _PRW=PRW0={4,3}, ALIB=0) and Linux (LPS0=0, LXEN=0, _PRW={4,3}, ALIB->XLIB=0xcafe)")
+print("PASS: ACPICA acpiexec VM verified Darwin wake GPE behavior and Linux-invalid _PRW GPE descriptors")
 PY

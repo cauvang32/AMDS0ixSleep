@@ -1,12 +1,11 @@
 /*
  * SSDT-FA507XV-Wake.dsl for ASUS TUF Gaming A15 FA507XV
  *
- * Adds Apple S0 wake GPE declarations (_PRW and PRW0 = { GPE 0x04, 0x03 }) on
- * \_SB.LID0 and \_SB.PWRB. AppleACPIPlatformExpert::initDevicePowerManagement
- * skips PRW0 unless _PRW is already present on the ACPI device, and the
- * native FA507XV DSDT defines neither on \_SB.LID0 or \_SB.PWRB. Defining both
- * ensures AppleACPIPlatform publishes acpi-wake-gpe + acpi-wake-s0-gpe and
- * arms EC GPE 0x04 during S0ix sleep (ignored by Linux/Windows).
+ * Adds Darwin-only _PRW and PRW0 methods on \_SB.LID0 and \_SB.PWRB.
+ * AppleACPIPlatformExpert::initDevicePowerManagement skips PRW0 unless _PRW
+ * is present on the ACPI device. The native FA507XV DSDT defines neither.
+ * Linux requires an integer or device/GPE reference in the first _PRW element;
+ * its empty nested package below is rejected rather than arming GPE 0x04.
  */
 DefinitionBlock ("", "SSDT", 2, "AMDS0X", "FA507WAK", 0x00000002)
 {
@@ -15,29 +14,79 @@ DefinitionBlock ("", "SSDT", 2, "AMDS0X", "FA507WAK", 0x00000002)
 
     Scope (\_SB.LID0)
     {
-        Name (_PRW, Package (0x02)
+        Method (_PRW, 0, NotSerialized)
         {
-            0x04,
-            0x03
-        })
-        Name (PRW0, Package (0x02)
+            If (_OSI ("Darwin"))
+            {
+                Return (Package (0x02)
+                {
+                    0x04,
+                    0x03
+                })
+            }
+
+            Return (Package (0x02)
+            {
+                Package (0x00) {},
+                0x03
+            })
+        }
+
+        Method (PRW0, 0, NotSerialized)
         {
-            0x04,
-            0x03
-        })
+            If (_OSI ("Darwin"))
+            {
+                Return (Package (0x02)
+                {
+                    0x04,
+                    0x03
+                })
+            }
+
+            Return (Package (0x02)
+            {
+                Package (0x00) {},
+                0x03
+            })
+        }
     }
 
     Scope (\_SB.PWRB)
     {
-        Name (_PRW, Package (0x02)
+        Method (_PRW, 0, NotSerialized)
         {
-            0x04,
-            0x03
-        })
-        Name (PRW0, Package (0x02)
+            If (_OSI ("Darwin"))
+            {
+                Return (Package (0x02)
+                {
+                    0x04,
+                    0x03
+                })
+            }
+
+            Return (Package (0x02)
+            {
+                Package (0x00) {},
+                0x03
+            })
+        }
+
+        Method (PRW0, 0, NotSerialized)
         {
-            0x04,
-            0x03
-        })
+            If (_OSI ("Darwin"))
+            {
+                Return (Package (0x02)
+                {
+                    0x04,
+                    0x03
+                })
+            }
+
+            Return (Package (0x02)
+            {
+                Package (0x00) {},
+                0x03
+            })
+        }
     }
 }

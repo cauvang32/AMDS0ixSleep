@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python ACPI AML builder and verifier for SSDT-ALIBFix.aml and SSDT-S0ix.aml."""
+"""Pure-Python AML builder and verifier for the repository's generated SSDTs."""
 
 import argparse
 import os
@@ -8,7 +8,6 @@ import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STAGE_ALIB = "/home/quocanh/FA507XV-Hackintosh/stage/EFI/OC/ACPI/SSDT-ALIBFix.aml"
 
 
 def encode_pkg_length(body_len: int) -> bytes:
@@ -84,12 +83,19 @@ def build_s0ix() -> bytes:
     return build_ssdt(b"AMDS0X", b"S0IX    ", 2, 0x20260408, scope_sb + scope_gpe)
 
 
+def build_wake_method(name: bytes) -> bytes:
+    osi_darwin = b"_OSI\x0dDarwin\x00"
+    wake_pkg = wrap_pkg(0x12, b"\x02\x0a\x04\x0a\x03")
+    no_wake_pkg = wrap_pkg(0x12, b"\x02" + wrap_pkg(0x12, b"\x00") + b"\x0a\x03")
+    if_darwin = wrap_pkg(0xA0, osi_darwin + b"\xa4" + wake_pkg)
+    method_body = name + b"\x00" + if_darwin + b"\xa4" + no_wake_pkg
+    return wrap_pkg(0x14, method_body)
+
+
 def build_fa507xv_wake() -> bytes:
-    pkg = wrap_pkg(0x12, b"\x02\x0a\x04\x0a\x03")
-    name_prw = b"\x08_PRW" + pkg
-    name_prw0 = b"\x08PRW0" + pkg
-    scope_lid0 = wrap_pkg(0x10, b"\x5c\x2e_SB_LID0" + name_prw + name_prw0)
-    scope_pwrb = wrap_pkg(0x10, b"\x5c\x2e_SB_PWRB" + name_prw + name_prw0)
+    methods = build_wake_method(b"_PRW") + build_wake_method(b"PRW0")
+    scope_lid0 = wrap_pkg(0x10, b"\x5c\x2e_SB_LID0" + methods)
+    scope_pwrb = wrap_pkg(0x10, b"\x5c\x2e_SB_PWRB" + methods)
     return build_ssdt(b"AMDS0X", b"FA507WAK", 2, 0x20260408, scope_lid0 + scope_pwrb)
 
 
@@ -146,31 +152,20 @@ def verify_aml(raw: bytes, expected_table: str) -> str:
     scope_name, p = read_name_path(raw, p)
     if expected_table == "WAKE":
         assert scope_name == "\\_SB_.LID0", f"Unexpected first WAKE scope: {scope_name}"
-        for expected_obj in (b"\x08_PRW", b"\x08PRW0"):
-            assert raw[p : p + 5] == expected_obj, f"Expected {expected_obj!r} in LID0, got {raw[p:p+5]!r}"
-            p += 5
-            assert raw[p] == 0x12
-            pkg_len, p = read_pkg_length(raw, p + 1)
-            assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
-            p += 5
-        assert p == scope_end
+        expected_methods = build_wake_method(b"_PRW") + build_wake_method(b"PRW0")
+        assert raw[p:scope_end] == expected_methods, "LID0 wake methods do not gate _PRW/PRW0 on Darwin"
+        p = scope_end
         assert raw[p] == 0x10
         sc2_start = p + 1
         sc2_len, p = read_pkg_length(raw, sc2_start)
-        assert sc2_start + sc2_len == len(raw)
+        sc2_end = sc2_start + sc2_len
         sc2_name, p = read_name_path(raw, p)
         assert sc2_name == "\\_SB_.PWRB", f"Unexpected second WAKE scope: {sc2_name}"
-        for expected_obj in (b"\x08_PRW", b"\x08PRW0"):
-            assert raw[p : p + 5] == expected_obj, f"Expected {expected_obj!r} in PWRB, got {raw[p:p+5]!r}"
-            p += 5
-            assert raw[p] == 0x12
-            pkg2_len, p = read_pkg_length(raw, p + 1)
-            assert raw[p : p + 5] == b"\x02\x0a\x04\x0a\x03"
-            p += 5
-        assert p == len(raw)
+        assert raw[p:sc2_end] == expected_methods, "PWRB wake methods do not gate _PRW/PRW0 on Darwin"
+        assert sc2_end == len(raw)
         return (
             f"SSDT FA507WAK (len={length}, csum=0x{csum:02x}): "
-            f"Scope(\\_SB_.LID0 & \\_SB_.PWRB) Name(_PRW & PRW0,{{0x04,0x03}})"
+            f"Scope(\\_SB_.LID0 & \\_SB_.PWRB) Darwin-only _PRW/PRW0({{0x04,0x03}})"
         )
 
     assert scope_name == "\\_SB_", f"Unexpected scope: {scope_name}"
@@ -260,6 +255,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify", action="store_true", help="Verify existing/generated .aml files strictly")
     ap.add_argument("--install-stage", action="store_true", help="Copy SSDT-ALIBFix.aml to stage EFI ACPI dir")
+    ap.add_argument("--stage-dir", help="Destination ACPI directory required by --install-stage")
     args = ap.parse_args()
 
     alib_path = os.path.join(HERE, "SSDT-ALIBFix.aml")
@@ -293,8 +289,14 @@ def main():
     print("OK:", verify_aml(wake_aml, "WAKE"))
 
     if args.install_stage:
-        shutil.copy2(alib_path, STAGE_ALIB)
-        print(f"Installed Linux-safe SSDT-ALIBFix.aml -> {STAGE_ALIB}")
+        if not args.stage_dir:
+            ap.error("--install-stage requires --stage-dir")
+        os.makedirs(args.stage_dir, exist_ok=True)
+        stage_path = os.path.join(args.stage_dir, "SSDT-ALIBFix.aml")
+        shutil.copy2(alib_path, stage_path)
+        print(f"Installed Linux-safe SSDT-ALIBFix.aml -> {stage_path}")
+    elif args.stage_dir:
+        ap.error("--stage-dir may only be used with --install-stage")
 
 
 if __name__ == "__main__":
