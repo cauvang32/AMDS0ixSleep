@@ -241,6 +241,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          AMDS0IX_VERSION="$(python3 -c 'import plistlib; print(plistlib.load(open("AMDS0ixSleep/Info.plist", "rb"))["CFBundleVersion"])')"
+          XHCINUDGE_VERSION="$(python3 -c 'import plistlib; print(plistlib.load(open("XhciNudge/Info.plist", "rb"))["CFBundleVersion"])')"
           NOTES_FILE="/tmp/release-notes.md"
           cat > "${NOTES_FILE}" << EOF
           ## AMDS0ixSleep ${TAG} (MIT License)
@@ -248,13 +250,13 @@ jobs:
           Prebuilt \`x86_64\` macOS kexts + verified ACPI SSDTs + No-USB \`OCESP\` install/rollback scripts for **ASUS TUF Gaming A15 FA507XV** (AMD Ryzen 9 7940H Phoenix / \`1022:14e8\`).
 
           ### Included in this release zip
-          - \`AMDS0ixSleep.kext\` (\`v1.6.1\`) — Lilu plugin + \`AMDS0ixPlatformAction\`:
+          - \`AMDS0ixSleep.kext\` (\`v${AMDS0IX_VERSION}\`) — Lilu plugin + \`AMDS0ixPlatformAction\`:
             - **Fixed AP Wake IPI Vector (\`0xD7\`) + Native \`gXnuPm.pmSendIPI\`:** Verified from Tahoe \`BootKernelExtensions.kc\` (\`_lapic_interrupt_base = 0xD0\`, slot \`7\` -> \`0xD7\`, not \`0xDE\`), prefers XNU's \`pmCallBacks_t::pmSendIPI\` (offset \`0x88\`) with full \`pmDispatch_t\`/\`pmCallBacks_t\` ABI \`static_assert\`s
             - **Always-On Lilu \`_pmCPUHalt\` Fallback + \`exitHaltToOff\` Wake:** Keeps \`hookPmCPUHalt\` installed as a pass-through when \`gPmRegistered=true\` so fallback remains active if \`pmKextRegister\` is blocked or unregistered; \`amdPmExitHaltToOff\` now stores \`kWakeOff\` and sends the PM wake IPI
             - **\`AMDI0030\` Pre-Sleep \`EOI_MASK\` + \`WAKE_INT_STATUS_REG0/1\` Snapshots + Simultaneous \`_EVT\`:** Pulses \`WAKE_INT_MASTER_REG\` (\`0xFED815FC\` bit 29) before \`SMU_MSG_OS_HINT(1)\`, logs \`GpioWakeSts0/1\` before & during sleep, dispatches both Pin 0 and Pin 54 \`_EVT\` independently, and shares \`finishS0ixWakeActions()\` across both wake paths
             - **\`ATKD\` (\`PNP0C14\`+\`ATK\`) + Telemetry Hardening:** Matches live FA507XV \`\\_SB_.ATKD\` directly, derives \`Version\` from \`xStringify(MODULE_VERSION)\`, and publishes \`LapicPmVec\`, \`PmSendIpiReady\`, \`BspFallbackHalts\`, \`GpioWakeSts0/1*\`, \`KbdBlDstsRaw\`, and \`KbdBlTurnedOff\`
             - Includes PR #2 Darwin-only \`_PRW\`/\`PRW0\` (\`SSDT-FA507XV-Wake.aml\`), opt-in \`amds0ix_tmr_wake=1\` (off by default), \`16\`-stage CMOS trace (\`amds0ix_trace\`), and SMU \`idlemask\`/FCH 48 MHz residency telemetry
-          - \`XhciNudge.kext\` (\`v1.3.1\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
+          - \`XhciNudge.kext\` (\`v${XHCINUDGE_VERSION}\`) — Synchronous \`registerPrioritySleepWakeInterest\` with \`CAPLENGTH\`/\`USBSTS\`, \`kIOMessageSystemWillPowerOn\` early resume (25 ms rapid rescan for 2 s), and proper \`kmod_info_t\` entry points
           - \`ACPI/SSDT-S0ix.aml\` — \`\\_SB.LPS0\` + \`\\_GPE.LXEN\` (\`_OSI("Darwin")\`)
           - \`ACPI/SSDT-FA507XV-Wake.aml\` — Darwin-only \`_PRW\`/\`PRW0\` (\`GPE 0x04\`); Linux rejects the non-Darwin GPE descriptor
           - \`ACPI/SSDT-ALIBFix.aml\` — Linux-safe \`ALIB -> XLIB\` fallback
