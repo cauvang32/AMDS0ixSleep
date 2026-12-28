@@ -149,6 +149,8 @@ if [[ "${STAGE}" != "kext" ]]; then
     cp -f --no-preserve=all "${SSDT_WAKE}" "${OC_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
 else
     rm -f "${OC_DIR}/ACPI/SSDT-S0ix.aml" "${OC_DIR}/ACPI/SSDT-FA507XV-Wake.aml"
+    echo "Note: --stage kext removed SSDT-S0ix.aml and SSDT-FA507XV-Wake.aml (minimal-surface fallback)."
+    echo "      For S0ix deep idle (IOPMDeepIdleSupported=Yes + acpi-wake-s0-gpe), run with: --stage ssdt"
 fi
 rm -rf "${OC_DIR}/Kexts/AMDS0ixSleep.kext"
 copy_tree_fat_safe "${AMDS0IX_KEXT}" "${OC_DIR}/Kexts/AMDS0ixSleep.kext"

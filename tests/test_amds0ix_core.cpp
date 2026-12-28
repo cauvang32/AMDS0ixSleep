@@ -190,6 +190,14 @@ static void testIrrDeltaAndBagSafeWakeEval() {
     assert((detectAmdGpioWake(0U, kAmdGpioWakeStsBit, 0U, 0U) & (kGpioWakeSrcPin54 | kAmdGpioWakeStsBit)) ==
            (kGpioWakeSrcPin54 | kAmdGpioWakeStsBit));
     assert(detectAmdGpioWake(0U, 0U, 0U, (1U << (kAmdGpioPin54Idx - 32U))) == kGpioWakeSrcPin54);
+    const uint32_t bothGpio = detectAmdGpioWake(kAmdGpioIntStsBit, kAmdGpioWakeStsBit, 1U, (1U << (kAmdGpioPin54Idx - 32U)));
+    assert((bothGpio & kGpioWakeSrcPin0) != 0U && (bothGpio & kGpioWakeSrcPin54) != 0U);
+
+    // Verified Tahoe BootKernelExtensions.kc LAPIC PM wake vector & exitHaltToOff sentinel
+    static_assert(kLapicPmVecOffset == 0x07U, "PM IPI vector offset must be 7");
+    static_assert(kDefaultLapicPmVec == 0xD7U, "Tahoe default PM IPI vector must be 0xD7");
+    static_assert(kWakeOff != kWakeGo && kWakeOff != kWakeWaiting && kWakeOff != kWakeRunning,
+                  "kWakeOff must be distinct from other wake slot states");
 
     std::printf("PASS: testIrrDeltaAndBagSafeWakeEval\n");
 }

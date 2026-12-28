@@ -6,21 +6,26 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.6.0`)
+## Components & Features (`v1.6.1`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
 2. **`ACPI/SSDT-FA507XV-Wake.aml` (`_PRW` + `PRW0` Wake GPE)**
-   - Exposes Darwin-only `_PRW` and `PRW0` methods returning `Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatformExpert::initDevicePowerManagement` passes its `_PRW` gate, publishes `acpi-wake-gpe` + `acpi-wake-s0-gpe`, and arms EC `GPE 0x04` during S0ix sleep. For other OSes, the first package element is an empty nested package; Linux's ACPI parser rejects it as a GPE descriptor and does not register GPE `0x04`. This is checked against upstream Linux `drivers/acpi/scan.c`, which requires a valid integer or device/GPE reference in that element.
+   - Exposes Darwin-only `_PRW` and `PRW0` methods returning `Package (2) { 0x04, 0x03 }` on `\_SB.LID0` and `\_SB.PWRB` so `AppleACPIPlatformExpert::initDevicePowerManagement` passes its `_PRW` gate, publishes `acpi-wake-gpe` + `acpi-wake-s0-gpe`, and arms EC `GPE 0x04` during S0ix sleep. For other OSes, the first package element is an empty nested package; Linux's ACPI parser rejects it as a GPE descriptor and does not register GPE `0x04`. This is checked against upstream Linux `drivers/acpi/scan.c`, which requires a valid integer or device/GPE reference in that element. If you boot Linux through OpenCore, a harmless `Unable to extract wakeup power resources` message may appear in `dmesg`; booting Ubuntu directly from the UEFI boot menu bypasses OpenCore ACPI injection altogether.
 3. **`ACPI/SSDT-ALIBFix.aml` (Linux-safe fix)**
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.0 — Lilu Plugin)**
-   - **What's New in `v1.6.0` (6 Root-Cause Hardware & XNU Fixes for FA507XV):**
-     - **Native XNU `pmKextRegister(102)` Fast 64-Bit AP Resume:** Registers XNU's native PM dispatch callbacks (`pmCPUHalt`, `exitHalt`, `exitHaltToOff`, `pmIPIHandler`) while keeping `MachineIdle = nullptr`. All 15 Zen 4 secondary CPUs remain in 64-bit long mode during sleep and resume in microseconds via `amdPmExitHalt` (`kWakeGo` + direct LAPIC `0xDE` PM IPI) straight into `_i386_init_slave_fast` instead of falling back to real-mode `INIT-SIPI-SIPI` `_intel_startCPU` (`call _halt_cpu`). (`amds0ix_pmreg=0` restores the Lilu `_pmCPUHalt` hook fallback.)
-     - **Complete `AMDI0030` GPIO Pin 0 & Pin 54 S0i3 Wake + W1C + `EOI_MASK` + `_EVT` / `FullWake`:** On FA507XV, both `PWRB` and `LID0` wake via `AMDI0030` GPIO Pin 0 (`Edge, ActiveHigh`, `_EVT(0)` notifies both) and `MP2C`/`PWRB` via Pin 54 (`Edge, ActiveLow`), which `VoodooGPIOAMD` clears at boot (`& 0xFFFF07FF`). `v1.6.0` arms Pin 0 and Pin 54 with exact trigger polarity, W1C-clears latched status (`orig | 0x30000000`), pulses `WAKE_INT_MASTER_REG` (`0xFED815FC` bit 29 `EOI_MASK`) on exit so level `IRQ 7` de-asserts cleanly, evaluates `\_SB.GPIO._EVT`, and calls `IOPMrootDomain::reportUserInput()` so macOS promotes `DarkWake -> FullWake` and turns the display on.
-     - **`PEP._DSM` AMD UUID Revision `2` (`0x3F`) + ASUS `ATKD` Keyboard Backlight Toggle:** Probes AMD LPS0 `_DSM` at revision `2` (`0x3F` instead of rev `0`'s `0x03`) so FA507XV executes AMD functions `2..5` (`Entry`/`Exit`/`DisplayOff`/`DisplayOn`), and suspends/restores the ASUS keyboard backlight cleanly via `\_SB.ATKD.WMNB` (`DSTS`/`DEVS` `0x00050021`).
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.1 — Lilu Plugin)**
+   - **What's New in `v1.6.1` (Tahoe KernelCollection Disassembly Fixes + PR #2):**
+     - **Fixed Critical AP Wake IPI Vector (`0xD7` instead of `0xDE`) & Native `gXnuPm.pmSendIPI`:** Disassembly of live macOS Tahoe `BootKernelExtensions.kc` proved `_lapic_interrupt_base = 0xD0` and `pmDispatch->pmIPIHandler` sits at slot **`7` (`0xD7`)**, not `14` (`0xDE`). `v1.6.1` fixes `kDefaultLapicPmVec = 0xD7U` (`kLapicPmVecOffset = 0x07U`), prefers XNU's `pmCallBacks_t::pmSendIPI` (offset `0x88`, `_lapic_send_ipi(cpu, 7)`), and adds compile-time `static_assert` ABI guards for every `pmDispatch_t` / `pmCallBacks_t` slot touched.
+     - **Always-On Lilu `_pmCPUHalt` Fallback & Safe `exitHaltToOff()`:** Keeps `hookPmCPUHalt` routed as a pass-through when `gPmRegistered == true`, preventing an unhooked race if another PM kext claims `_pmDispatch` or `AMDS0ixPlatformAction::stop()` unregisters it. `amdPmExitHaltToOff()` now stores `kWakeOff` (`0xDEAD0FF0U`) and sends the PM wake IPI so halted APs exit `inb`/`mwait` into `cli; hlt`.
+     - **`AMDI0030` Pre-Sleep `EOI_MASK` Pulse, `WAKE_INT_STATUS_REG0/1` Snapshots & Simultaneous `_EVT`:** Pulses `WAKE_INT_MASTER_REG` (`0xFED815FC` bit 29) after arming Pin 0/54 and before `SMU_MSG_OS_HINT(1)` to clear stale firmware/VoodooGPIOAMD IRQ 7 latches, snapshots `WAKE_INT_STATUS_REG0/1` before and during sleep, dispatches both Pin 0 and Pin 54 `_EVT` independently (fixes `else if` drop), and extracts shared `finishS0ixWakeActions()` so the `hookSleepPlatform` fallback also runs `_EVT` and `reportUserInput()`.
+     - **`ATKD` (`PNP0C14` + `_UID=ATK`) Match & Telemetry Hardening:** Matches live FA507XV `\_SB_.ATKD` directly (in addition to `ATK0100`/`ATKD`), derives `Version` from `xStringify(MODULE_VERSION)`, and publishes `LapicPmVec`, `PmSendIpiReady`, `BspFallbackHalts`, `GpioWakeSts0/1Before/During`, `KbdBlDstsRaw`, and `KbdBlTurnedOff`.
+   - **Previous `v1.6.0` (6 Root-Cause Hardware & XNU Fixes for FA507XV):**
+     - **Native XNU `pmKextRegister(102)` Fast 64-Bit AP Resume:** Registers XNU's native PM dispatch callbacks (`pmCPUHalt`, `exitHalt`, `exitHaltToOff`, `pmIPIHandler`) while keeping `MachineIdle = nullptr`. All 15 Zen 4 secondary CPUs remain in 64-bit long mode during sleep and resume in microseconds via `amdPmExitHalt` (`kWakeGo` + PM wake IPI `0xD7`) straight into `_i386_init_slave_fast` instead of falling back to real-mode `INIT-SIPI-SIPI` `_intel_startCPU` (`call _halt_cpu`). (`amds0ix_pmreg=0` restores the Lilu `_pmCPUHalt` hook fallback.)
+     - **Complete `AMDI0030` GPIO Pin 0 & Pin 54 S0i3 Wake + W1C + `EOI_MASK` + `_EVT` / `FullWake`:** On FA507XV, both `PWRB` and `LID0` wake via `AMDI0030` GPIO Pin 0 (`Edge, ActiveHigh`, `_EVT(0)` notifies both) and `MP2C`/`PWRB` via Pin 54 (`Edge, ActiveLow`), which `VoodooGPIOAMD` clears at boot (`& 0xFFFF07FF`). Arms Pin 0 and Pin 54 with exact trigger polarity, W1C-clears latched status (`orig | 0x30000000`), pulses `WAKE_INT_MASTER_REG` (`0xFED815FC` bit 29 `EOI_MASK`) before sleep and on exit so level `IRQ 7` de-asserts cleanly, evaluates `\_SB.GPIO._EVT`, and calls `IOPMrootDomain::reportUserInput()` so macOS promotes `DarkWake -> FullWake` and turns the display on.
+     - **`PEP._DSM` AMD UUID Revision `2` (`0x3F`) + ASUS `ATKD` Keyboard Backlight Toggle:** Probes AMD LPS0 `_DSM` at revision `2` (`0x3F` instead of rev `0`'s `0x03`) so FA507XV executes AMD functions `2..5` (`Entry`/`Exit`/`DisplayOff`/`DisplayOn`), and suspends/restores the ASUS keyboard backlight cleanly via `\_SB.ATKD.WMNB` (`DSTS`/`DEVS` `0x00050021`). If `AsusBridge.kext` (`org.asuscontrol.driver.AsusBridge`) ever contends on `ATKD.WMNB`, pass `amds0ix_kbdbl=0` to isolate.
      - **AMD Phoenix Hardware Halt Hygiene:** Drains pending EC `0x66` `SCI_EVT` queries before halt (`amds0ix_ec_drain`), flushes `PM_TMR` (`0x808`) after `0x414`/`0x415`, asserts `PC6En` (MSR `0xC0010292` bit 32, `amds0ix_pc6`), clears stopped HPET standing matches (`0xFED00000`, `amds0ix_hpet_fix`), W1C-clears `PM1_STS.RTC_STS` before restoring `PM1_EN`, and expands `D3hot` cleanup for driverless `1022:14ec`, `1022:15e3`, and `10de:22be` (plus opt-in `amds0ix_d3igpu=1` for `1002:15bf` Radeon 780M with full PCI header restore).
    - **Important Notes During Sleep Bring-Up on FA507XV:**
      - **Stop `asusctld` before testing sleep:** `org.asuscontrol.daemon` (`/usr/local/bin/asusctld`) polls `DEVS 0x00120075` hundreds of times per second including during sleep entry. Unload it (`launchctl bootout gui/$(id -u)/org.asuscontrol.daemon`) during S0ix testing.
@@ -85,11 +90,11 @@ cd ../AMDS0ixSleep && chmod +x build.sh && ./build.sh
 
 ### Staged Install onto `OCESP` from Ubuntu
 ```bash
-# Step 1 (safest): install ONLY AMDS0ixSleep.kext first to verify kext load + PMC/PEP probe
-sudo ./scripts/install-to-ocesp.sh --stage kext --dist ./dist
-
-# Step 2 (once Step 1 boots cleanly with USB working): add SSDT-S0ix + SSDT-FA507XV-Wake (recommended; keeps your working XhciNudge/ALIB)
+# Recommended: kext + Darwin-only SSDT-S0ix.aml + SSDT-FA507XV-Wake.aml (keeps your working XhciNudge/ALIB)
 sudo ./scripts/install-to-ocesp.sh --stage ssdt --dist ./dist
+
+# Minimal-surface fallback: install ONLY AMDS0ixSleep.kext (removes SSDT-S0ix & SSDT-FA507XV-Wake)
+sudo ./scripts/install-to-ocesp.sh --stage kext --dist ./dist
 ```
 
 ---

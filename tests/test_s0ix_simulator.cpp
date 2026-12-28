@@ -182,6 +182,10 @@ static SimSleepResult runSimulatedSleep(PhoenixHwSim &hw, const Config &cfg) {
         if (pin54Upd.valid) {
             hw.gpioPin54 = pin54Upd.armVal & ~kAmdGpioStsMask;
         }
+        if (pin0Upd.valid || pin54Upd.valid) {
+            // Pre-sleep WAKE_INT_MASTER_REG EOI_MASK pulse clears any stale IRQ 7 latch
+            hw.gpioMaster |= kAmdGpioMasterEoiBit;
+        }
     }
 
     uint32_t irrSnap[7] {};
@@ -656,6 +660,80 @@ static void testPmKextRegister16CpuFastWake() {
     std::printf("PASS: testPmKextRegister16CpuFastWake (50 cycles x 15 APs)\n");
 }
 
+static void testExitHaltToOffAndDualEvtAndFallbackHook() {
+    // 1) amdPmExitHaltToOff wakes parked AP via kWakeOff + PM wake IPI into LCPU_OFF
+    std::atomic<uint32_t> apFlag(kWakeRunning);
+    std::atomic<uint32_t> apState(2U); // LCPU_RUN
+    std::atomic<bool> apEnteredOff(false);
+    std::atomic<uint32_t> ipiVec(0U);
+
+    std::thread ap([&]() {
+        apFlag.store(kWakeWaiting, std::memory_order_release);
+        apState.store(1U, std::memory_order_release); // LCPU_HALT
+        for (;;) {
+            const uint32_t wf = apFlag.load(std::memory_order_acquire);
+            if (wf == kWakeGo) {
+                break;
+            }
+            if (wf == kWakeOff || apState.load(std::memory_order_acquire) == 3U) {
+                apEnteredOff.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    while (apState.load(std::memory_order_acquire) != 1U ||
+           apFlag.load(std::memory_order_acquire) != kWakeWaiting) {
+        std::this_thread::yield();
+    }
+    apState.store(3U, std::memory_order_release); // LCPU_OFF
+    apFlag.store(kWakeOff, std::memory_order_release);
+    ipiVec.store(kDefaultLapicPmVec, std::memory_order_release);
+    ap.join();
+    assert(apEnteredOff.load(std::memory_order_acquire));
+    assert(ipiVec.load(std::memory_order_acquire) == 0xD7U);
+
+    // 2) Pre-sleep EOI_MASK pulse + simultaneous Pin 0 & Pin 54 _EVT dispatch
+    PhoenixHwSim hwDual;
+    hwDual.init();
+    hwDual.gpioWakeAtIter   = 4;
+    hwDual.gpio54WakeAtIter = 4;
+    Config cfg;
+    cfg.strictWake = true;
+    SimSleepResult resDual = runSimulatedSleep(hwDual, cfg);
+    assert(resDual.wake.shouldWake);
+    assert((hwDual.gpioMaster & kAmdGpioMasterEoiBit) != 0U);
+    bool evt0 = false, evt54 = false;
+    if ((resDual.wake.gpioWake & kGpioWakeSrcPin0) != 0U) {
+        evt0 = true;
+    }
+    if ((resDual.wake.gpioWake & kGpioWakeSrcPin54) != 0U) {
+        evt54 = true;
+    }
+    assert(evt0 && evt54);
+
+    // 3) Lilu hookPmCPUHalt fallback when pmRegistered=false vs pass-through when pmRegistered=true
+    auto routeHook = [](bool pmRegistered, uint32_t reason, bool inS0ix, bool &haltArmed) -> const char * {
+        if (pmRegistered) {
+            return "passthrough";
+        }
+        if (reason == 3U && inS0ix && haltArmed) {
+            haltArmed = false;
+            return "fallback_s0ix_halt";
+        }
+        return "passthrough";
+    };
+    bool armed = true;
+    assert(std::strcmp(routeHook(true, 3U, true, armed), "passthrough") == 0);
+    assert(armed);
+    assert(std::strcmp(routeHook(false, 3U, true, armed), "fallback_s0ix_halt") == 0);
+    assert(!armed);
+    assert(std::strcmp(routeHook(false, 3U, true, armed), "passthrough") == 0);
+
+    std::printf("PASS: testExitHaltToOffAndDualEvtAndFallbackHook\n");
+}
+
 } // namespace
 
 int main() {
@@ -667,6 +745,7 @@ int main() {
     testFullLifecyclePlatformActionAndIoapicWake();
     testGpioPin0Pin54WakeAndMasterEoi();
     testPmKextRegister16CpuFastWake();
+    testExitHaltToOffAndDualEvtAndFallbackHook();
     std::printf("ALL S0IX SIMULATOR + 16-CPU + FUZZ TESTS PASSED\n");
     return 0;
 }

@@ -124,12 +124,14 @@ constexpr uint32_t kLapicPhysBase        = 0xFEE00000U;
 constexpr uint32_t kLapicMapSize         = 0x1000U;
 constexpr uint32_t kLapicIrrBase         = 0x200U;
 constexpr uint32_t kMsrX2ApicIrrBase     = 0x820U;
-constexpr uint8_t  kDefaultLapicPmVec    = 0xDEU;
+constexpr uint8_t  kLapicPmVecOffset     = 0x07U; // _pmKextRegister slot 7 -> 0xD0 + 0x07 = 0xD7 on Tahoe
+constexpr uint8_t  kDefaultLapicPmVec    = 0xD7U;
 
 constexpr uint32_t kMaxCpus              = 64U;
 constexpr uint32_t kWakeRunning          = 0xAABBCCDDU;
 constexpr uint32_t kWakeWaiting          = 0xFFFFFFFFU;
 constexpr uint32_t kWakeGo               = 0x31412718U;
+constexpr uint32_t kWakeOff              = 0xDEAD0FF0U;
 
 constexpr uint32_t kMsrAmdCStateAddr     = 0xC0010073U; // MSRC001_0073 CStateIoBaseAddr
 constexpr uint32_t kMsrAmdPc6En          = 0xC0010292U; // MSRC001_0292 bit 32 = PC6En
