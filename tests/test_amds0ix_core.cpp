@@ -582,10 +582,33 @@ static void testNvidiaGpuPmAndFlrHelpers() {
     assert(parseNvGpuPmMode("2") == NvGpuPmMode::D3HotFlr);
     assert(parseNvGpuPmMode("flr") == NvGpuPmMode::D3HotFlr);
     assert(parseNvGpuPmMode("d3hot+flr") == NvGpuPmMode::D3HotFlr);
+    assert(parseNvGpuPmMode("3") == NvGpuPmMode::Perst);
+    assert(parseNvGpuPmMode("perst") == NvGpuPmMode::Perst);
+    assert(parseNvGpuPmMode("d3hot+perst") == NvGpuPmMode::Perst);
     assert(parseNvGpuPmMode("bogus") == NvGpuPmMode::Off);
     assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::Off), "off") == 0);
     assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::D3Hot), "d3hot") == 0);
     assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::D3HotFlr), "flr") == 0);
+    assert(std::strcmp(nvGpuPmModeName(NvGpuPmMode::Perst), "perst") == 0);
+
+    // Phoenix GPP0 PERST# (GPIO 40) + PME_Turn_Off + L0 link helpers
+    assert(kAmdGpioPin40Off == 0x05A0U);
+    assert(kAmdGpioPin154Off == 0x0768U);
+    assert(isPhoenixGpp0RootPort(kVendorAMD, kDevPhoenixGpp0, 0U, 1U, 1U));
+    assert(!isPhoenixGpp0RootPort(kVendorAMD, kDevPhoenixGpp0, 0U, 1U, 2U));
+    assert(!isPhoenixGpp0RootPort(0x8086U, kDevPhoenixGpp0, 0U, 1U, 1U));
+    assert(isAmdGpioPerstSafeToPulse(0x00C10000U));
+    assert(!isAmdGpioPerstSafeToPulse(0x00800000U)); // PIN_STS=0 -> refuse
+    assert(!isAmdGpioPerstSafeToPulse(0xFFFFFFFFU));
+    assert(!isAmdGpioPerstSafeToPulse(0x00000000U));
+    assert(computeAmdGpioOutputVal(0x00C10040U, false) == 0x00810040U);
+    assert(computeAmdGpioOutputVal(0x00810040U, true) == 0x00C10040U);
+    assert(computePmeTurnOffBase(0xAAFF03FFU, 1U, 1U) == 0xAA0900FFU);
+    assert(isPcieLinkUpL0(0x2001U, 0x00000010U));  // Gen1 + DLLLA + L0
+    assert(isPcieLinkUpL0(0x2004U, 0x12340010U));  // Gen4 + DLLLA + L0
+    assert(!isPcieLinkUpL0(0x0004U, 0x00000010U)); // DLLLA=0
+    assert(!isPcieLinkUpL0(0x2000U, 0x00000010U)); // speed=0
+    assert(!isPcieLinkUpL0(0x2004U, 0x0000001FU)); // L23_READY != L0
 
     // FLR capability, Bus Master clear, DevCtl FLR trigger, and post-reset VID readiness
     assert(isPciFlrSupported(kPciExpDevCapFlr));

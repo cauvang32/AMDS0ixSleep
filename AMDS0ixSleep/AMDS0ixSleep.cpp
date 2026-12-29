@@ -125,6 +125,78 @@ static inline void pciCfgWrite16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t r
     }
 }
 
+static inline void pciCfgWrite32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t val) {
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(bus, dev, fn, reg));
+    ioOut32(kPciCfgDataPort, val);
+    if ((rflags & 0x200ULL) != 0ULL) {
+        __asm__ volatile("sti" ::: "memory");
+    }
+}
+
+static inline uint32_t smnRead32Direct(uint8_t idxReg, uint8_t dataReg, uint32_t smnAddr) {
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    const uint32_t prevIdx = ioIn32(kPciCfgDataPort);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    ioOut32(kPciCfgDataPort, smnAddr);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, dataReg));
+    const uint32_t val = ioIn32(kPciCfgDataPort);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    ioOut32(kPciCfgDataPort, prevIdx);
+    if ((rflags & 0x200ULL) != 0ULL) {
+        __asm__ volatile("sti" ::: "memory");
+    }
+    return val;
+}
+
+static inline void smnWrite32Direct(uint8_t idxReg, uint8_t dataReg, uint32_t smnAddr, uint32_t val) {
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    const uint32_t prevIdx = ioIn32(kPciCfgDataPort);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    ioOut32(kPciCfgDataPort, smnAddr);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, dataReg));
+    ioOut32(kPciCfgDataPort, val);
+    ioOut32(kPciCfgAddrPort, makePciCfgAddr(0U, 0U, 0U, idxReg));
+    ioOut32(kPciCfgDataPort, prevIdx);
+    if ((rflags & 0x200ULL) != 0ULL) {
+        __asm__ volatile("sti" ::: "memory");
+    }
+}
+
+static bool sendDxioPciePowerCmd(uint32_t lane, uint32_t op) {
+    bool ready = false;
+    for (uint32_t i = 0U; i < 500U; ++i) {
+        if ((smnRead32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxCmd) & kDxioMboxReadyBit) != 0U) {
+            ready = true;
+            break;
+        }
+        IODelay(100);
+    }
+    if (!ready) {
+        return false;
+    }
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg0, lane);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg1, op);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg2, 0U);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg3, 0U);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg4, 0U);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxArg5, 0U);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxCmd, kDxioCmdPciePower);
+    smnWrite32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxDoorbell, 0xFFFFFFFFU);
+    for (uint32_t i = 0U; i < 1000U; ++i) {
+        if ((smnRead32Direct(kPciSmnAltIndexReg, kPciSmnAltDataReg, kSmnDxioMboxCmd) & kDxioMboxReadyBit) != 0U) {
+            return true;
+        }
+        IODelay(100);
+    }
+    return false;
+}
+
 static inline void ioOut8(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" :: "a"(val), "Nd"(port));
 }
@@ -323,11 +395,29 @@ struct NvidiaGpuInfo {
     uint16_t audioDid       = 0;
     uint8_t  audioPmCap     = 0;
     uint16_t audioPmcsrBoot = 0;
+    // Parent PCIe root port (e.g. 00:01.1 GPP0 1022:14ed) + PERST#/PWOK GPIO snapshots
+    bool     rpFound        = false;
+    bool     rpIsPhoenixGpp0 = false;
+    uint8_t  rpBus          = 0;
+    uint8_t  rpSlot         = 0;
+    uint8_t  rpFunc         = 0;
+    uint16_t rpVid          = 0;
+    uint16_t rpDid          = 0;
+    uint8_t  rpPmCap        = 0;
+    uint8_t  rpPcieCap      = 0;
+    uint32_t perstGpioBoot  = 0;
+    uint32_t pwokGpioBoot   = 0;
     // Active sleep transition state (for restore in finishS0ixWakeActions)
     bool     enteredD3      = false;
     uint16_t origPmcsr      = 0;
     bool     audioEnteredD3 = false;
     uint16_t audioOrigPmcsr = 0;
+    bool     perstAsserted  = false;
+    uint32_t origPerstGpio  = 0;
+    uint16_t origRpSlotCtl  = 0;
+    uint16_t origRpDevCtl2  = 0;
+    uint16_t origRpCmd      = 0;
+    uint16_t origRpPmcsr    = 0;
 };
 
 static NvidiaGpuInfo gNvGpu {};
@@ -371,6 +461,13 @@ struct LastSleepSummary {
     uint16_t   nvGpuVendorWake       = 0;
     bool       nvGpuFlrDone          = false;
     uint32_t   nvGpuFlrWaitMs        = 0;
+    bool       nvGpuPerstDone        = false;
+    uint32_t   nvGpuPerstWaitMs      = 0;
+    bool       nvGpuDxioDownOk       = false;
+    bool       nvGpuDxioUpOk         = false;
+    uint8_t    nvGpuLcBefore         = 0;
+    uint8_t    nvGpuLcSleep          = 0;
+    uint8_t    nvGpuLcWake           = 0;
     uint8_t    bspApicId             = 0;
     WakeStatus wake                  = {};
     bool       testWake              = false;
@@ -1353,17 +1450,77 @@ static void discoverNvidiaGpu() {
         }
     }
 
-    SYSLOG("amds0ix", "NVIDIA GPU %s (%04x:%04x) pmCap=0x%02x pmcsr=0x%04x(noSoftRst=%d) pcieCap=0x%02x flr=%d audio=%d(0x%04x) mode=%s",
+    // Discover parent root port on bus 0 whose secondary bus == gNvGpu.bus (e.g. 00:01.1 GPP0).
+    for (uint8_t slot = 0U; slot < 32U && !gNvGpu.rpFound; ++slot) {
+        for (uint8_t fn = 0U; fn < 8U && !gNvGpu.rpFound; ++fn) {
+            const uint32_t rId = pciCfgRead32(0U, slot, fn, 0x00U);
+            const uint16_t rVid = static_cast<uint16_t>(rId & 0xFFFFU);
+            const uint16_t rDid = static_cast<uint16_t>(rId >> 16);
+            if (rVid == 0xFFFFU || rVid == 0x0000U) {
+                if (fn == 0U) {
+                    break;
+                }
+                continue;
+            }
+            const uint32_t hdr = pciCfgRead32(0U, slot, fn, 0x0CU);
+            const uint8_t hdrType = static_cast<uint8_t>((hdr >> 16) & 0x7FU);
+            if (hdrType == 0x01U) {
+                const uint32_t busNum = pciCfgRead32(0U, slot, fn, 0x18U);
+                const uint8_t secBus = static_cast<uint8_t>((busNum >> 8) & 0xFFU);
+                if (secBus == gNvGpu.bus) {
+                    gNvGpu.rpFound = true;
+                    gNvGpu.rpBus   = 0U;
+                    gNvGpu.rpSlot  = slot;
+                    gNvGpu.rpFunc  = fn;
+                    gNvGpu.rpVid   = rVid;
+                    gNvGpu.rpDid   = rDid;
+                    gNvGpu.rpIsPhoenixGpp0 = isPhoenixGpp0RootPort(rVid, rDid, 0U, slot, fn);
+                    const uint16_t rSts = pciCfgRead16(0U, slot, fn, 0x06U);
+                    if ((rSts & 0x0010U) != 0U) {
+                        uint8_t ptr = static_cast<uint8_t>(pciCfgRead16(0U, slot, fn, 0x34U) & 0xFCU);
+                        for (uint32_t steps = 0U; ptr >= 0x40U && steps < 48U; ++steps) {
+                            const uint16_t capHdr = pciCfgRead16(0U, slot, fn, ptr);
+                            const uint8_t capId = static_cast<uint8_t>(capHdr & 0xFFU);
+                            if (capId == kPciCapIdPm && gNvGpu.rpPmCap == 0U) {
+                                gNvGpu.rpPmCap = ptr;
+                            } else if (capId == kPciCapIdPcie && gNvGpu.rpPcieCap == 0U) {
+                                gNvGpu.rpPcieCap = ptr;
+                            }
+                            const uint8_t next = static_cast<uint8_t>((capHdr >> 8) & 0xFCU);
+                            if (next == ptr || next == 0U) {
+                                break;
+                            }
+                            ptr = next;
+                        }
+                    }
+                }
+            }
+            if (fn == 0U && ((hdr >> 16) & 0x80U) == 0U) {
+                break;
+            }
+        }
+    }
+
+    if (gFchSscVa != nullptr) {
+        gNvGpu.perstGpioBoot = *reinterpret_cast<volatile uint32_t *>(gFchSscVa + kAmdGpioPin40Off);
+        gNvGpu.pwokGpioBoot  = *reinterpret_cast<volatile uint32_t *>(gFchSscVa + kAmdGpioPin154Off);
+    }
+
+    SYSLOG("amds0ix", "NVIDIA GPU %s (%04x:%04x) pmCap=0x%02x pmcsr=0x%04x(noSoftRst=%d) pcieCap=0x%02x flr=%d audio=%d(0x%04x) rp=%d(%02x:%02x.%x,%04x:%04x,gpp0=%d) gpio40=0x%08x pwok=0x%08x mode=%s",
            gNvGpuBdfBuf, gNvGpu.vid, gNvGpu.did, gNvGpu.pmCap, gNvGpu.pmcsrBoot,
            (gNvGpu.pmcsrBoot & kPciPmcsrNoSoftRst) != 0U ? 1 : 0,
            gNvGpu.pcieCap, gNvGpu.flrSupported ? 1 : 0,
            gNvGpu.audioFound ? 1 : 0, gNvGpu.audioDid,
+           gNvGpu.rpFound ? 1 : 0, gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc,
+           gNvGpu.rpVid, gNvGpu.rpDid, gNvGpu.rpIsPhoenixGpp0 ? 1 : 0,
+           gNvGpu.perstGpioBoot, gNvGpu.pwokGpioBoot,
            nvGpuPmModeName(gCfg.nvGpuPm));
 }
 
 static void suspendNvidiaGpuPm() {
     gNvGpu.enteredD3 = false;
     gNvGpu.audioEnteredD3 = false;
+    gNvGpu.perstAsserted = false;
     gLastSummary.nvGpuPmcsrBefore = 0U;
     gLastSummary.nvGpuPmcsrSleep  = 0U;
     gLastSummary.nvGpuPmcsrWake   = 0U;
@@ -1371,6 +1528,13 @@ static void suspendNvidiaGpuPm() {
     gLastSummary.nvGpuVendorWake  = 0U;
     gLastSummary.nvGpuFlrDone     = false;
     gLastSummary.nvGpuFlrWaitMs   = 0U;
+    gLastSummary.nvGpuPerstDone   = false;
+    gLastSummary.nvGpuPerstWaitMs = 0U;
+    gLastSummary.nvGpuDxioDownOk  = false;
+    gLastSummary.nvGpuDxioUpOk    = false;
+    gLastSummary.nvGpuLcBefore    = 0U;
+    gLastSummary.nvGpuLcSleep     = 0U;
+    gLastSummary.nvGpuLcWake      = 0U;
 
     if (!gNvGpu.found || gNvGpu.pmCap == 0U) {
         return;
@@ -1411,11 +1575,148 @@ static void suspendNvidiaGpuPm() {
     gNvGpu.enteredD3 = true;
     gLastSummary.nvGpuPmcsrSleep = pciCfgRead16(gNvGpu.bus, gNvGpu.slot, gNvGpu.func,
                                                 static_cast<uint8_t>(gNvGpu.pmCap + 4U));
+
+    // Opt-in fundamental PERST# + GPP0 L2/L3 + DXIO power-down (GC6I/DL23 sequence; never touches PWEN/PWOK).
+    if (gCfg.nvGpuPm == NvGpuPmMode::Perst &&
+        gNvGpu.rpIsPhoenixGpp0 &&
+        gNvGpu.rpPcieCap != 0U &&
+        gFchSscVa != nullptr) {
+        volatile uint32_t *gpio40Ptr = reinterpret_cast<volatile uint32_t *>(gFchSscVa + kAmdGpioPin40Off);
+        const uint32_t curGpio40 = *gpio40Ptr;
+        if (isAmdGpioPerstSafeToPulse(curGpio40)) {
+            gLastSummary.nvGpuLcBefore = static_cast<uint8_t>(
+                smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcState0) & kSmnGpp0LcStateMask);
+
+            const uint8_t slotCtlReg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x18U);
+            const uint8_t devCtl2Reg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x28U);
+            gNvGpu.origRpSlotCtl = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, slotCtlReg);
+            gNvGpu.origRpDevCtl2 = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, devCtl2Reg);
+            gNvGpu.origRpCmd     = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, 0x04U);
+            if (gNvGpu.rpPmCap != 0U) {
+                gNvGpu.origRpPmcsr = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc,
+                                                  static_cast<uint8_t>(gNvGpu.rpPmCap + 4U));
+            }
+
+            // Suppress GPP0 HotPlug/DLLSC/PDC interrupts before taking the link down.
+            pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, slotCtlReg,
+                          static_cast<uint16_t>(gNvGpu.origRpSlotCtl & kPciExpSlotCtlMaskHp));
+
+            // PME_Turn_Off broadcast + wait for L23_READY (SSDT_9 M402, strictly bounded).
+            const uint32_t orig84 = pciCfgRead32(0U, 0U, 0U, kPciNbPmeTurnOffReg);
+            const uint32_t base84 = computePmeTurnOffBase(orig84, gNvGpu.rpSlot, gNvGpu.rpFunc);
+            pciCfgWrite32(0U, 0U, 0U, kPciNbPmeTurnOffReg, base84 | 0x0100U);
+            pciCfgWrite32(0U, 0U, 0U, kPciNbPmeTurnOffReg, base84 | 0x0300U);
+            for (uint32_t i = 0U; i < 2000U; ++i) {
+                if ((pciCfgRead32(0U, 0U, 0U, kPciNbPmeTurnOffReg) & 0x0400U) != 0U) {
+                    break;
+                }
+                IODelay(100);
+            }
+            for (uint32_t i = 0U; i < 2000U; ++i) {
+                const uint32_t lc = smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcState0);
+                if ((lc & kSmnGpp0LcStateMask) == kSmnGpp0LcL23) {
+                    break;
+                }
+                IODelay(100);
+            }
+            pciCfgWrite32(0U, 0U, 0U, kPciNbPmeTurnOffReg, base84 | 0x0100U);
+            gLastSummary.nvGpuLcSleep = static_cast<uint8_t>(
+                smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcState0) & kSmnGpp0LcStateMask);
+
+            // DXIO lane 0 power-down (direct bounded equivalent of ALIB(0x12, 0x09)).
+            gLastSummary.nvGpuDxioDownOk = sendDxioPciePowerCmd(0U, kDxioOpPowerDown);
+            for (uint32_t ms = 0U; ms < 30U; ++ms) {
+                IODelay(1000);
+            }
+
+            // Assert PERST# LOW via FCH GPIO 40 (matches SSDT_4 GC6I M010(REST, Zero)).
+            gNvGpu.origPerstGpio = curGpio40;
+            *gpio40Ptr = computeAmdGpioOutputVal(curGpio40, false);
+            (void)*gpio40Ptr;
+            gNvGpu.perstAsserted = true;
+            for (uint32_t ms = 0U; ms < 10U; ++ms) {
+                IODelay(1000);
+            }
+        }
+    }
 }
 
 static void resumeNvidiaGpuPm() {
     if (!gNvGpu.found || gNvGpu.pmCap == 0U) {
         return;
+    }
+
+    if (gNvGpu.perstAsserted && gFchSscVa != nullptr && gNvGpu.rpPcieCap != 0U) {
+        volatile uint32_t *gpio40Ptr = reinterpret_cast<volatile uint32_t *>(gFchSscVa + kAmdGpioPin40Off);
+        // Deassert PERST# HIGH (matches SSDT_4 GC6O/PON M010(REST, One)) + 100 ms reset settle.
+        *gpio40Ptr = computeAmdGpioOutputVal(gNvGpu.origPerstGpio, true);
+        (void)*gpio40Ptr;
+        gNvGpu.perstAsserted = false;
+        for (uint32_t ms = 0U; ms < 100U; ++ms) {
+            IODelay(1000);
+        }
+
+        // DXIO lane 0 power-up / retrain (direct bounded equivalent of ALIB(0x13, 0x09)).
+        gLastSummary.nvGpuDxioUpOk = sendDxioPciePowerCmd(0U, kDxioOpPowerUp);
+
+        // Wait for GPP0 Link Active (DLLLA) and SMN PCIE_LC_STATE0 == L0 (0x10), bounded 500 ms.
+        const uint8_t devStaReg  = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x0AU);
+        const uint8_t linkStaReg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x12U);
+        const uint8_t slotCtlReg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x18U);
+        const uint8_t slotStaReg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x1AU);
+        const uint8_t devCtl2Reg = static_cast<uint8_t>(gNvGpu.rpPcieCap + 0x28U);
+        uint32_t waitedMs = 100U;
+        for (uint32_t i = 0U; i < 5000U; ++i) {
+            const uint16_t linkSta = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, linkStaReg);
+            const uint32_t lc = smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcState0);
+            if (isPcieLinkUpL0(linkSta, lc)) {
+                break;
+            }
+            IODelay(100);
+            if ((i % 10U) == 9U) {
+                waitedMs++;
+            }
+        }
+
+        // TPV2() / M403(0, 1, 1, 0): clear SMN 0x11140280 bit 22.
+        const uint32_t lcCntl = smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcCntl);
+        smnWrite32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcCntl, lcCntl & ~kSmnGpp0LcCntlBit22);
+
+        // Ensure GPP0 is in D0 with IO/MEM/BME enabled, clear latched PDC/CED, restore LTR & SlotCtl.
+        if (gNvGpu.rpPmCap != 0U) {
+            const uint16_t rpPmcsr = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc,
+                                                  static_cast<uint8_t>(gNvGpu.rpPmCap + 4U));
+            if (rpPmcsr != 0xFFFFU && (rpPmcsr & kPciPmcsrStateMask) != 0U) {
+                pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc,
+                              static_cast<uint8_t>(gNvGpu.rpPmCap + 4U),
+                              computePmcsrForState(rpPmcsr, 0U));
+            }
+        }
+        const uint16_t rpCmd = pciCfgRead16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, 0x04U);
+        pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, 0x04U,
+                      static_cast<uint16_t>(rpCmd | gNvGpu.origRpCmd | kPciCmdEnableAll));
+        pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, slotStaReg, kPciExpSlotStaPdc);
+        pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, devStaReg, kPciExpDevStaCed);
+        pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, devCtl2Reg, gNvGpu.origRpDevCtl2);
+        pciCfgWrite16(gNvGpu.rpBus, gNvGpu.rpSlot, gNvGpu.rpFunc, slotCtlReg, gNvGpu.origRpSlotCtl);
+
+        // Poll 01:00.0 Vendor ID == 0x10DE (not 0xFFFF / CRS 0x0001), bounded to 1000 ms.
+        uint16_t vidPost = pciCfgRead16(gNvGpu.bus, gNvGpu.slot, gNvGpu.func, 0x00U);
+        while (!isPciVendorReadyAfterReset(vidPost, kVendorNVIDIA) && waitedMs < 1500U) {
+            for (uint32_t k = 0U; k < 10U; ++k) {
+                IODelay(1000);
+            }
+            waitedMs += 10U;
+            vidPost = pciCfgRead16(gNvGpu.bus, gNvGpu.slot, gNvGpu.func, 0x00U);
+        }
+
+        gLastSummary.nvGpuLcWake = static_cast<uint8_t>(
+            smnRead32Direct(kPciSmnIndexReg, kPciSmnDataReg, kSmnGpp0LcState0) & kSmnGpp0LcStateMask);
+        gLastSummary.nvGpuPerstWaitMs = waitedMs;
+        gLastSummary.nvGpuPerstDone = isPciVendorReadyAfterReset(vidPost, kVendorNVIDIA);
+        // PERST# already cold-reset 01:00.0 + 01:00.1 to D0; skip D3hot->D0 write.
+        gNvGpu.enteredD3 = false;
+        gNvGpu.audioEnteredD3 = false;
     }
 
     if (gNvGpu.enteredD3) {
@@ -1719,6 +2020,10 @@ static void populateHwTelemetryDict(OSDictionary *dict) {
     dictSetU64(dict, "NvGpuPmcsrBoot", gNvGpu.pmcsrBoot, 16);
     dictSetBool(dict, "NvGpuNoSoftRst", (gNvGpu.pmcsrBoot & kPciPmcsrNoSoftRst) != 0U);
     dictSetBool(dict, "NvGpuAudioFound", gNvGpu.audioFound);
+    dictSetBool(dict, "NvGpuRpFound", gNvGpu.rpFound);
+    dictSetBool(dict, "NvGpuRpIsGpp0", gNvGpu.rpIsPhoenixGpp0);
+    dictSetU64(dict, "NvGpuPerstGpioBoot", gNvGpu.perstGpioBoot, 32);
+    dictSetU64(dict, "NvGpuPwokGpioBoot", gNvGpu.pwokGpioBoot, 32);
     dictSetBool(dict, "UserInputEnabled", gCfg.userInput);
     dictSetU64(dict, "UserInputCalls", gUserInputCalls, 32);
     dictSetBool(dict, "KbdBlEnabled", gCfg.kbdBl);
@@ -1862,7 +2167,7 @@ static void publishSleepTelemetry() {
            gLastSummary.gpioPin54Before,
            gLastSummary.gpioPin54During);
     SYSLOG("amds0ix",
-           "wake5: nvgpu=%d mode=%s pmcsr=(0x%04x->0x%04x->0x%04x) cmd=0x%04x vid=0x%04x flr=(%d,%ums)",
+           "wake5: nvgpu=%d mode=%s pmcsr=(0x%04x->0x%04x->0x%04x) cmd=0x%04x vid=0x%04x flr=(%d,%ums) perst=(%d,%ums) dxio=(%d,%d) lc=(0x%02x->0x%02x->0x%02x)",
            gNvGpu.found ? 1 : 0,
            nvGpuPmModeName(gCfg.nvGpuPm),
            gLastSummary.nvGpuPmcsrBefore,
@@ -1871,7 +2176,14 @@ static void publishSleepTelemetry() {
            gLastSummary.nvGpuCmdWake,
            gLastSummary.nvGpuVendorWake,
            gLastSummary.nvGpuFlrDone ? 1 : 0,
-           gLastSummary.nvGpuFlrWaitMs);
+           gLastSummary.nvGpuFlrWaitMs,
+           gLastSummary.nvGpuPerstDone ? 1 : 0,
+           gLastSummary.nvGpuPerstWaitMs,
+           gLastSummary.nvGpuDxioDownOk ? 1 : 0,
+           gLastSummary.nvGpuDxioUpOk ? 1 : 0,
+           gLastSummary.nvGpuLcBefore,
+           gLastSummary.nvGpuLcSleep,
+           gLastSummary.nvGpuLcWake);
 
     if (gHasLastMetrics && gLastMetrics.s0i3LastEntryStatus == 0U) {
         SYSLOG("amds0ix",
@@ -1950,6 +2262,13 @@ static void publishSleepTelemetry() {
     dictSetU64(dict, "NvGpuVendorWake", gLastSummary.nvGpuVendorWake, 16);
     dictSetBool(dict, "NvGpuFlrDone", gLastSummary.nvGpuFlrDone);
     dictSetU64(dict, "NvGpuFlrWaitMs", gLastSummary.nvGpuFlrWaitMs, 32);
+    dictSetBool(dict, "NvGpuPerstDone", gLastSummary.nvGpuPerstDone);
+    dictSetU64(dict, "NvGpuPerstWaitMs", gLastSummary.nvGpuPerstWaitMs, 32);
+    dictSetBool(dict, "NvGpuDxioDownOk", gLastSummary.nvGpuDxioDownOk);
+    dictSetBool(dict, "NvGpuDxioUpOk", gLastSummary.nvGpuDxioUpOk);
+    dictSetU64(dict, "NvGpuLcBefore", gLastSummary.nvGpuLcBefore, 8);
+    dictSetU64(dict, "NvGpuLcSleep", gLastSummary.nvGpuLcSleep, 8);
+    dictSetU64(dict, "NvGpuLcWake", gLastSummary.nvGpuLcWake, 8);
 
     if (OSString *blkStr = OSString::withCString(blockerBuf)) {
         dict->setObject("LastBlockers", blkStr);

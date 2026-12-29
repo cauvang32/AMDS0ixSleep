@@ -6,7 +6,7 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
 
 ---
 
-## Components & Features (`v1.6.5`)
+## Components & Features (`v1.6.6`)
 
 1. **`ACPI/SSDT-S0ix.aml` (`\_SB.LPS0` + `\_GPE.LXEN`)**
    - Exposes `\_SB.LPS0 -> One` and `\_GPE.LXEN -> One` under `_OSI ("Darwin")` so `AppleACPIPlatformExpert::initPlatformPowerManagement` enables `IOPMDeepIdleSupported` (`fSupportsDeepIdle = 1`), calls `enableWakeGPEMethods()`, and routes sleep without BIOS `_S3_`.
@@ -16,8 +16,10 @@ Brings Linux-style **S0ix (`s2idle` / Modern Standby)** — including **Embedded
    - Guards `\_SB.ALIB` with `If (_OSI ("Darwin")) { Return (Zero) } Else { Return (\_SB.XLIB (Arg0, Arg1)) }` so Linux `amdgpu` SMU works normally when booted via OpenCore.
 4. **`XhciNudge/` (`XhciNudge.kext` v1.3.1)**
    - Reconstructed from `local.XhciNudge` with proper `kmod_info_t`, `CAPLENGTH + 0x04` (`USBSTS.HCHalted`) MMIO offset, synchronous `registerPrioritySleepWakeInterest()`, and **`kIOMessageSystemWillPowerOn` early resume** with a 25 ms rapid D3->D0 controller rescan for 2 seconds after wake.
-5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.5 — Lilu Plugin)**
-   - **What's New in `v1.6.5` (Synchronous Pre-Driver Wake Telemetry & Opt-In NVIDIA dGPU `D3hot`/`FLR` S0ix Bridge):**
+5. **`AMDS0ixSleep/` (`AMDS0ixSleep.kext` v1.6.6 — Lilu Plugin)**
+   - **What's New in `v1.6.6` (Opt-In Bounded `GPP0` `PERST#` + DXIO Link-Cycle Mode `amds0ix_nvgpu_pm=perst`):**
+     - **Direct Bounded `GPP0` L2/L3 + DXIO + FCH GPIO 40 `PERST#` Fundamental Reset (`amds0ix_nvgpu_pm=perst`, default `off`):** Offline ACPI audit of FA507XV BIOS `.314` (`SSDT_4` `PG00`) revealed a firmware bug in `PON()` (`If (M009(PWOK) == Zero) Return (Zero)` + unbounded `While (M009(PWOK) == Zero)`), making stock `PG00._OFF`/`_ON` unsafe. `v1.6.6` implements the safe `GC6I`/`GC6O` (`DL23`/`L23D` + `REST` GPIO 40 `PERST#`) sequence directly in C++ with strict timeouts — never touching `PWEN`/`PWOK` and bypassing `SSDT-ALIBFix` / `ABR0._INI` via direct SMN (`0x0C9109C8` DXIO mailbox + `0x11140280`/`0x11140294` `GPP0` LC registers + `00:00.0` `0x84` `PME_Turn_Off`) — and publishes `NvGpuRpFound`, `NvGpuRpIsGpp0`, `NvGpuPerstGpioBoot`, `NvGpuPwokGpioBoot`, `NvGpuPerstDone`, `NvGpuPerstWaitMs`, `NvGpuDxioDownOk`, `NvGpuDxioUpOk`, and `NvGpuLcBefore/Sleep/Wake` synchronously before `NVRM::gpuResume()`.
+   - **Previous `v1.6.5` (Synchronous Pre-Driver Wake Telemetry & Opt-In NVIDIA dGPU `D3hot`/`FLR` S0ix Bridge):**
      - **Synchronous `AMDS0ixTelemetry` + `wake1..5` Publish Inside `IOPlatformWakeAction`:** Hardware testing of `v1.6.4` (`01bd`) confirmed AMD `MWAITX` self-wake (`2.613 s`) and direct `Sleep -> FullWake` (`Wake Type = User`, `Display is turned on`), followed by a hard freeze right after `NVRM::setPowerState(1)` started (`MachineState=27`, `nvrm-pm="suspended"`) — before the `+100 ms` deferred telemetry timer ran. `v1.6.5` publishes `AMDS0ixTelemetry`, `wake1..5`, and CMOS `0xAF` synchronously inside `finishS0ixWakeActions()` (before downstream drivers resume), keeping only GPIO `_EVT` and fallback `reportUserInput()` deferred.
      - **Opt-In Direct CF8/CFC NVIDIA dGPU S0ix Power/Reset (`amds0ix_nvgpu_pm=off|d3hot|flr`, default `off`):** `01bd` `IOPCIFamily` traces showed `GFX0` (`01:00.0` RTX 4060 `AD107`) stayed in `D0` (`PMCSR=0`) across the entire S0ix sleep while `NVRM::gpuSuspend()` unloaded GSP-RM expecting an S3 D3/reset transition. `v1.6.5` discovers the discrete NVIDIA GPU + sibling HDMI audio at boot and uses direct interrupt-safe `CF8`/`CFC` access (bypassing `IOPCIFamily`'s `kConfigOpPaused` shadow state) to publish read-only `NvGpu*` telemetry by default, or optionally transition `01:00.0` + `01:00.1` to `D3hot` during sleep (`amds0ix_nvgpu_pm=d3hot`) and/or issue a PCIe Base Spec §6.6.2 Function Level Reset (`amds0ix_nvgpu_pm=flr`) on wake before `IOPCIFamily::restoreDeviceState()` and `NVRM::pciRestoreAfterWake()` run.
    - **Previous `v1.6.4` (Direct `FullWake`, Native Zen `MWAITX` Self-Wake & `AMDI0030` Polarity/IOAPIC Fix):**
@@ -180,7 +182,7 @@ Linux is useful as a reference for ACPI LPS0 sequencing, AMD PMC SMU logging, bl
 | `amds0ix_apc3=0` | `1` | Disable AMD C3/CC6 parking of offline AP cores during S0ix sleep |
 | `amds0ix_d3unbound=0` | `1` | Disable `D3hot` power transition of driverless PCIe endpoints (`IPU`, `USB4`, `ACP`) during sleep |
 | `amds0ix_d3nvaudio=1` | `0` | Opt-in `D3hot` for driverless `10de:22be` (`01:00.1` RTX 4060 HDMI Audio; off by default to avoid racing `NVRM`) |
-| `amds0ix_nvgpu_pm=off\|d3hot\|flr` | `off` | Opt-in direct CF8/CFC NVIDIA dGPU S0ix power management (`d3hot` or `d3hot+flr` / `flr` after `NVRM::gpuSuspend()` and before `IOPCIFamily`/`NVRM` wake; `off` = read-only telemetry) |
+| `amds0ix_nvgpu_pm=off\|d3hot\|flr\|perst` | `off` | Opt-in direct CF8/CFC/SMN/GPIO NVIDIA dGPU S0ix power management (`d3hot`, `flr`, or `perst` = `GPP0` L2/L3 + DXIO + FCH GPIO 40 `PERST#` reset without cutting `PWEN`; `off` = read-only telemetry) |
 | `amds0ix_userinput=0` | `1` | Disable deferred post-wake `IOPMrootDomain::reportUserInput()` (`DarkWake → FullWake` display promotion) |
 | `amds0ix_trace=0xNN` | off (`0`) | Opt-in extended CMOS (`0x80..0xFF`) stage markers (`0xA0..0xAF`) across resets; pick an unused slot from `TraceFreeSlots` (`0x88` is firmware-owned on FA507XV) |
 | `amds0ix_pmreg=0` | `1` | Disable `pmKextRegister(102)` fast AP resume and fall back to Lilu `_pmCPUHalt` hook |

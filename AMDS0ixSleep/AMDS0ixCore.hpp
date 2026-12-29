@@ -30,6 +30,30 @@ constexpr uint16_t kDevNvidiaAd107Audio  = 0x22BEU; // 01:00.1 RTX 4060 HDMI Aud
 
 constexpr uint8_t  kPciSmnIndexReg       = 0x60U;
 constexpr uint8_t  kPciSmnDataReg        = 0x64U;
+constexpr uint8_t  kPciSmnAltIndexReg    = 0xA0U; // NBIO SMN pair used by AmdTable ALIB/A046
+constexpr uint8_t  kPciSmnAltDataReg     = 0xA4U;
+constexpr uint8_t  kPciNbPmeTurnOffReg   = 0x84U; // 00:00.0 IOC_PME_TURNOFF (SSDT_9 M402)
+constexpr uint16_t kDevPhoenixGpp0       = 0x14EDU; // 00:01.1 Phoenix PCIe GPP0 root port
+
+// AMD Phoenix GPP0 (00:01.1) & DXIO PCIe Power Mailbox SMN Registers (SSDT_1 A046 + SSDT_4/9)
+constexpr uint32_t kSmnGpp0LcCntl        = 0x11140280U; // PCIE_LC_CNTL (bit 22 cleared by TPV2/M403)
+constexpr uint32_t kSmnGpp0LcCntlBit22   = (1U << 22);
+constexpr uint32_t kSmnGpp0LcState0      = 0x11140294U; // PCIE_LC_STATE0 ([5:0]: 0x10=L0, 0x1F=L23)
+constexpr uint32_t kSmnGpp0LcStateMask   = 0x3FU;
+constexpr uint32_t kSmnGpp0LcL0          = 0x10U;
+constexpr uint32_t kSmnGpp0LcL23         = 0x1FU;
+constexpr uint32_t kSmnDxioMboxCmd       = 0x0C9109C8U; // A160: bit 31 ready, cmd<<8
+constexpr uint32_t kSmnDxioMboxArg0      = 0x0C9109CCU; // A161: DXIO start lane (0 for GPP0)
+constexpr uint32_t kSmnDxioMboxArg1      = 0x0C9109D0U; // A162: 1=power-up (ALIB 0x13), 2=down (0x12)
+constexpr uint32_t kSmnDxioMboxArg2      = 0x0C9109D4U; // A163
+constexpr uint32_t kSmnDxioMboxArg3      = 0x0C9109D8U; // A164
+constexpr uint32_t kSmnDxioMboxArg4      = 0x0C9109DCU; // A165
+constexpr uint32_t kSmnDxioMboxArg5      = 0x0C9109E0U; // A166
+constexpr uint32_t kSmnDxioMboxDoorbell  = 0x0C910554U; // A167: write 0xFFFFFFFF to ring
+constexpr uint32_t kDxioMboxReadyBit     = 0x80000000U;
+constexpr uint32_t kDxioCmdPciePower     = 0x2400U;     // 0x24 << 8 (SSDT_1 A046)
+constexpr uint32_t kDxioOpPowerUp        = 0x01U;       // ALIB(0x13, 0x09)
+constexpr uint32_t kDxioOpPowerDown      = 0x02U;       // ALIB(0x12, 0x09)
 
 constexpr uint32_t kSmnPmcBaseLo         = 0x13B102E8U;
 constexpr uint32_t kSmnPmcBaseHi         = 0x13B102ECU;
@@ -52,6 +76,13 @@ constexpr uint32_t kAmdGpioBaseOff       = 0x0500U; // 0xFED81500: Pin 0 control
 constexpr uint32_t kAmdGpioPin0Off       = 0x0500U; // Pin 0: PWRB + LID0 (Edge, ActiveHigh)
 constexpr uint32_t kAmdGpioPin54Idx      = 54U;
 constexpr uint32_t kAmdGpioPin54Off      = 0x0500U + (kAmdGpioPin54Idx * 4U); // 0x05D8: MP2C + PWRB
+constexpr uint32_t kAmdGpioPin40Idx      = 40U;                               // 0x28: FA507XV dGPU PERST# (REST)
+constexpr uint32_t kAmdGpioPin40Off      = 0x0500U + (kAmdGpioPin40Idx * 4U); // 0x05A0 (0xFED815A0)
+constexpr uint32_t kAmdGpioPin154Idx     = 154U;                              // 0x9A: FA507XV dGPU PWOK (read-only)
+constexpr uint32_t kAmdGpioPin154Off     = 0x0500U + (kAmdGpioPin154Idx * 4U); // 0x0768 (0xFED81768)
+constexpr uint32_t kAmdGpioOutValBit     = (1U << 22);                        // OUTPUT_VALUE
+constexpr uint32_t kAmdGpioOutEnBit      = (1U << 23);                        // OUTPUT_ENABLE
+constexpr uint32_t kAmdGpioOutMask       = kAmdGpioOutValBit | kAmdGpioOutEnBit;
 constexpr uint32_t kAmdGpioMasterOff     = 0x05FCU; // 0xFED815FC: WAKE_INT_MASTER_REG (index 63)
 constexpr uint32_t kAmdGpioMasterEoiBit  = (1U << 29); // EOI_MASK
 constexpr uint32_t kAmdGpioWakeSts0Off   = 0x07F8U; // 0xFED817F8: WAKE_INT_STATUS_REG0 (Pin 0 = bit 0)
@@ -83,9 +114,15 @@ constexpr uint16_t kPciPmcsrPmeSts       = 0x8000U;
 constexpr uint8_t  kPciCapIdPm           = 0x01U;
 constexpr uint8_t  kPciCapIdPcie         = 0x10U;
 constexpr uint16_t kPciCmdBusMaster      = 0x0004U;
+constexpr uint16_t kPciCmdEnableAll      = 0x0007U; // IO + MEM + Bus Master
 constexpr uint32_t kPciExpDevCapFlr      = (1U << 28);
 constexpr uint16_t kPciExpDevCtlFlr      = 0x8000U;
+constexpr uint16_t kPciExpDevStaCed      = 0x0001U; // Correctable Error Detected (W1C)
 constexpr uint16_t kPciExpDevStaTrp      = 0x0020U;
+constexpr uint16_t kPciExpLinkStaSpeedMask = 0x000FU;
+constexpr uint16_t kPciExpLinkStaDllla   = 0x2000U; // Data Link Layer Link Active
+constexpr uint16_t kPciExpSlotCtlMaskHp  = 0xEFD7U; // Clear PDCE(3), HPIE(5), DLLSCE(12) (SSDT_4)
+constexpr uint16_t kPciExpSlotStaPdc     = 0x0008U; // Presence Detect Changed (W1C)
 constexpr uint16_t kPciCfgAddrPort       = 0x0CF8U;
 constexpr uint16_t kPciCfgDataPort       = 0x0CFCU;
 constexpr uint16_t kPciVendorCrs         = 0x0001U;
@@ -455,6 +492,7 @@ enum class NvGpuPmMode : uint8_t {
     Off      = 0, // Read-only telemetry of NVIDIA dGPU PCIe PMCSR/CMD/VID (default)
     D3Hot    = 1, // Put 01:00.0 (+ sibling 01:00.1) in D3hot during S0ix, restore D0 before NVRM resume
     D3HotFlr = 2, // D3hot during S0ix + D0 + PCIe Function Level Reset (FLR) before IOPCIFamily/NVRM resume
+    Perst    = 3, // D3hot + GPP0 L2/L3 + DXIO down + FCH GPIO 40 PERST# pulse + L0 retrain (no PWEN cut)
 };
 
 struct Config {
@@ -478,7 +516,7 @@ struct Config {
     bool     d3NvidiaAudio = false; // amds0ix_d3nvaudio=1 opts in D3hot for unbound 10de:22be (01:00.1)
     bool     userInput  = true;  // amds0ix_userinput=0 disables deferred DarkWake->FullWake reportUserInput()
     uint32_t testMs     = 0;     // amds0ix_test_ms=<1..60000> opt-in Stage 1 PM_TMR self-exit (0 = OFF)
-    NvGpuPmMode nvGpuPm = NvGpuPmMode::Off; // amds0ix_nvgpu_pm=off|d3hot|flr (0|1|2; default 0)
+    NvGpuPmMode nvGpuPm = NvGpuPmMode::Off; // amds0ix_nvgpu_pm=off|d3hot|flr|perst (0|1|2|3; default 0)
     IdleMode mode       = IdleMode::C3;
     uint16_t overrideCStatePort = 0;
     uint8_t  traceIndex = 0;     // amds0ix_trace=0x80..0xFF (0 = disabled)
@@ -603,7 +641,7 @@ inline bool isNvidiaGpuPciDevice(uint32_t classCode24, uint16_t vendorId) {
     return vendorId == kVendorNVIDIA && (((classCode24 >> 16) & 0xFFU) == 0x03U);
 }
 
-/// Parse amds0ix_nvgpu_pm=<off|0|d3hot|1|flr|2>. Unknown values safely default to Off.
+/// Parse amds0ix_nvgpu_pm=<off|0|d3hot|1|flr|2|perst|3>. Unknown values safely default to Off.
 inline NvGpuPmMode parseNvGpuPmMode(const char *str) {
     if (str == nullptr || str[0] == '\0') {
         return NvGpuPmMode::Off;
@@ -618,6 +656,13 @@ inline NvGpuPmMode parseNvGpuPmMode(const char *str) {
          str[5] == '+' && str[6] == 'f' && str[7] == 'l' && str[8] == 'r' && str[9] == '\0')) {
         return NvGpuPmMode::D3HotFlr;
     }
+    if ((str[0] == '3' && str[1] == '\0') ||
+        (str[0] == 'p' && str[1] == 'e' && str[2] == 'r' && str[3] == 's' && str[4] == 't' && str[5] == '\0') ||
+        (str[0] == 'd' && str[1] == '3' && str[2] == 'h' && str[3] == 'o' && str[4] == 't' &&
+         str[5] == '+' && str[6] == 'p' && str[7] == 'e' && str[8] == 'r' && str[9] == 's' &&
+         str[10] == 't' && str[11] == '\0')) {
+        return NvGpuPmMode::Perst;
+    }
     return NvGpuPmMode::Off;
 }
 
@@ -625,9 +670,39 @@ inline const char *nvGpuPmModeName(NvGpuPmMode mode) {
     switch (mode) {
         case NvGpuPmMode::D3Hot:    return "d3hot";
         case NvGpuPmMode::D3HotFlr: return "flr";
+        case NvGpuPmMode::Perst:    return "perst";
         case NvGpuPmMode::Off:
         default:                    return "off";
     }
+}
+
+/// Match AMD Phoenix GPP0 (00:01.1, 1022:14ed) root port before using FA507XV PERST#/DXIO lane 0.
+inline bool isPhoenixGpp0RootPort(uint16_t vid, uint16_t did, uint8_t bus, uint8_t slot, uint8_t func) {
+    return vid == kVendorAMD && did == kDevPhoenixGpp0 && bus == 0U && slot == 1U && func == 1U;
+}
+
+/// Verify FCH GPIO 40 (PERST#) is mapped and currently deasserted HIGH before pulsing it LOW.
+inline bool isAmdGpioPerstSafeToPulse(uint32_t gpioReg) {
+    return gpioReg != 0xFFFFFFFFU && gpioReg != 0U && (gpioReg & kAmdGpioPinStsBit) != 0U;
+}
+
+/// Compute FCH GPIO register with OUTPUT_ENABLE=1 and OUTPUT_VALUE=(high ? 1 : 0) (matches SSDT_9 M010).
+inline uint32_t computeAmdGpioOutputVal(uint32_t origReg, bool high) {
+    return (origReg & ~kAmdGpioOutMask) | kAmdGpioOutEnBit | (high ? kAmdGpioOutValBit : 0U);
+}
+
+/// Compute 00:00.0 reg 0x84 base word for PME_Turn_Off targeting root port (rpSlot, rpFunc) (SSDT_9 M402).
+inline uint32_t computePmeTurnOffBase(uint32_t origReg84, uint8_t rpSlot, uint8_t rpFunc) {
+    const uint32_t bdfBits = (static_cast<uint32_t>(rpSlot & 0x1FU) << 19) |
+                             (static_cast<uint32_t>(rpFunc & 0x07U) << 16);
+    return (origReg84 & 0xFF00FCFFU) | bdfBits;
+}
+
+/// Check PCIe Link Status (speed >= Gen1 + DLLLA) and SMN PCIE_LC_STATE0 == L0 (0x10).
+inline bool isPcieLinkUpL0(uint16_t linkSta, uint32_t lcState0) {
+    return ((linkSta & kPciExpLinkStaSpeedMask) >= 1U) &&
+           ((linkSta & kPciExpLinkStaDllla) != 0U) &&
+           ((lcState0 & kSmnGpp0LcStateMask) == kSmnGpp0LcL0);
 }
 
 inline bool isPciFlrSupported(uint32_t pcieDevCap) {
